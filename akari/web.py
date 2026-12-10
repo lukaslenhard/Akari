@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,6 +23,50 @@ from .watch import Watcher
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "akari_session"
+LOGIN_WINDOW = 15 * 60          # Sekunden
+LOGIN_MAX_PER_IP = 5            # Fehlversuche pro IP im Fenster
+LOGIN_MAX_PER_NAME = 20         # Fehlversuche pro Benutzername im Fenster (verteilte Angriffe)
+
+
+class LoginThrottle:
+    """Bremst Passwort-Raten: zu viele Fehlversuche → für LOGIN_WINDOW gesperrt (nur im Speicher)."""
+
+    def __init__(self):
+        self.fails: dict[str, list[float]] = {}
+        self.lock = threading.Lock()
+
+    def _recent(self, key: str, now: float) -> list[float]:
+        ts = [t for t in self.fails.get(key, []) if now - t < LOGIN_WINDOW]
+        if ts:
+            self.fails[key] = ts
+        else:
+            self.fails.pop(key, None)
+        return ts
+
+    def blocked(self, ip: str, name: str) -> bool:
+        now = time.time()
+        with self.lock:
+            return (len(self._recent("ip:" + ip, now)) >= LOGIN_MAX_PER_IP
+                    or len(self._recent("name:" + name.lower(), now)) >= LOGIN_MAX_PER_NAME)
+
+    def fail(self, ip: str, name: str):
+        now = time.time()
+        with self.lock:
+            for k in ("ip:" + ip, "name:" + name.lower()):
+                self.fails.setdefault(k, []).append(now)
+
+    def ok(self, ip: str):
+        with self.lock:
+            self.fails.pop("ip:" + ip, None)
+
+
+def client_ip(request: Request) -> str:
+    """Hinter dem Cloudflare-Tunnel steht die echte Adresse in CF-Connecting-IP."""
+    return (request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")).strip()
+
+
+def is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
 PUBLIC = {"/login", "/setup", "/theme.css", "/logo.svg", "/favicon.ico"}
 
 # Hotaru-Palette (Stand bei der Einrichtung) – falls ~/.cache/hotaru/palette.json fehlt
@@ -146,9 +192,16 @@ def create_app(watch: bool = False) -> FastAPI:
             raise HTTPException(403, "nur für Admins")
         return u
 
-    def _login_response(u: users.User) -> Response:
+    throttle = LoginThrottle()
+    app.state.throttle = throttle
+
+    def _set_session(resp: Response, u: users.User, request: Request):
+        resp.set_cookie(COOKIE, users.make_session(u), httponly=True, samesite="lax", secure=is_https(request),
+                        max_age=C.SESSION_DAYS * 86400)
+
+    def _login_response(u: users.User, request: Request) -> Response:
         resp = RedirectResponse("/", status_code=303)
-        resp.set_cookie(COOKIE, users.make_session(u), httponly=True, samesite="lax", max_age=C.SESSION_DAYS * 86400)
+        _set_session(resp, u, request)
         return resp
 
     @app.get("/login", response_class=HTMLResponse)
@@ -158,11 +211,16 @@ def create_app(watch: bool = False) -> FastAPI:
         return (STATIC / "login.html").read_text(encoding="utf-8")
 
     @app.post("/login")
-    def login(name: str = Form(...), passwort: str = Form(...)):
+    def login(request: Request, name: str = Form(...), passwort: str = Form(...)):
+        ip = client_ip(request)
+        if throttle.blocked(ip, name):
+            return RedirectResponse("/login?gesperrt=1", status_code=303)
         u = users.verify(name, passwort)
         if not u:
+            throttle.fail(ip, name)
             return RedirectResponse("/login?falsch=1", status_code=303)
-        return _login_response(u)
+        throttle.ok(ip)
+        return _login_response(u, request)
 
     @app.get("/setup", response_class=HTMLResponse)
     def setup_form():
@@ -171,7 +229,7 @@ def create_app(watch: bool = False) -> FastAPI:
         return (STATIC / "login.html").read_text(encoding="utf-8").replace("data-mode=\"login\"", "data-mode=\"setup\"")
 
     @app.post("/setup")
-    def setup(name: str = Form(...), passwort: str = Form(...), anzeigename: str = Form("")):
+    def setup(request: Request, name: str = Form(...), passwort: str = Form(...), anzeigename: str = Form("")):
         if users.exists_any():
             raise HTTPException(409, "schon eingerichtet")
         try:  # das erste Konto bekommt die vorhandene Ablage (AKARI_ROOT) und ist Admin
@@ -180,7 +238,7 @@ def create_app(watch: bool = False) -> FastAPI:
             return RedirectResponse(f"/setup?fehler={e}", status_code=303)
         prepare(u.root)
         start_watch(u.root)
-        return _login_response(u)
+        return _login_response(u, request)
 
     @app.post("/logout")
     def logout():
@@ -479,8 +537,7 @@ def create_app(watch: bool = False) -> FastAPI:
             raise HTTPException(400, str(e))
         resp = JSONResponse({"ok": True})
         if target == u.name:  # eigene Sitzung mit neuem Passwort weiterführen
-            resp.set_cookie(COOKIE, users.make_session(users.get(u.name)), httponly=True, samesite="lax",
-                            max_age=C.SESSION_DAYS * 86400)
+            _set_session(resp, users.get(u.name), request)
         return resp
 
     return app

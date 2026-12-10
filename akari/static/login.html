@@ -50,6 +50,7 @@
   if (setup) { document.getElementById("btn").textContent = "Konto anlegen"; f.passwort.autocomplete = "new-password"; }
   const q = new URLSearchParams(location.search), err = document.getElementById("err");
   if (q.has("falsch")) { err.textContent = "Benutzername oder Passwort falsch."; err.style.display = "block"; }
+  if (q.has("gesperrt")) { err.textContent = "Zu viele Fehlversuche – bitte in 15 Minuten erneut versuchen."; err.style.display = "block"; }
   if (q.get("fehler")) { err.textContent = q.get("fehler"); err.style.display = "block"; }
 </script>
 </body>

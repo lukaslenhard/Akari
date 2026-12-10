@@ -616,3 +616,31 @@ def test_ablagen_ordner(tmp_path, monkeypatch):
     monkeypatch.setattr(C, "ABLAGEN", str(tmp_path / "hdd"))
     u = users.create("max", "max-pw-12345")
     assert u.root == tmp_path / "hdd" / "max" and u.root.is_dir()
+
+
+def test_login_bremse_und_secure_cookie(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import config as C
+    from akari.web import create_app
+    monkeypatch.setattr(C, "ROOT", tmp_path / "ablage")
+    with TestClient(create_app(watch=False)) as c:
+        r = c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
+        assert "secure" not in r.headers["set-cookie"].lower()  # http im Heimnetz
+        c.post("/logout"); c.cookies.clear()
+        a = {"cf-connecting-ip": "203.0.113.7"}
+        for _ in range(5):
+            r = c.post("/login", data={"name": "lukas", "passwort": "falsch!!"}, headers=a, follow_redirects=False)
+            assert r.headers["location"] == "/login?falsch=1"
+        # jetzt gesperrt – auch mit richtigem Passwort
+        r = c.post("/login", data={"name": "lukas", "passwort": "akari-test-1"}, headers=a, follow_redirects=False)
+        assert r.headers["location"] == "/login?gesperrt=1" and "set-cookie" not in r.headers
+        # andere IP über den Tunnel (HTTPS): darf, Cookie ist Secure
+        b = {"cf-connecting-ip": "198.51.100.9", "x-forwarded-proto": "https"}
+        r = c.post("/login", data={"name": "lukas", "passwort": "akari-test-1"}, headers=b, follow_redirects=False)
+        assert r.headers["location"] == "/" and "secure" in r.headers["set-cookie"].lower()
+        # nach Ablauf des Fensters wieder frei
+        th = c.app.state.throttle
+        for k in th.fails:
+            th.fails[k] = [t - 16 * 60 for t in th.fails[k]]
+        r = c.post("/login", data={"name": "lukas", "passwort": "akari-test-1"}, headers=a, follow_redirects=False)
+        assert r.headers["location"] == "/"
