@@ -608,3 +608,11 @@ def test_upload_limits(root, monkeypatch, tmp_path):
         with pytest.raises(ValueError, match="entpackt größer als 2 MB"):
             inbox.add("bombe.zip", io.BytesIO(buf.getvalue()))
         assert set(inbox._dir().iterdir()) == before
+
+
+def test_ablagen_ordner(tmp_path, monkeypatch):
+    from akari import config as C, users
+    assert users.default_root("max") == C.DATA / "ablagen" / "max"
+    monkeypatch.setattr(C, "ABLAGEN", str(tmp_path / "hdd"))
+    u = users.create("max", "max-pw-12345")
+    assert u.root == tmp_path / "hdd" / "max" and u.root.is_dir()

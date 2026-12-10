@@ -14,6 +14,7 @@ VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "2"))
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))
+ABLAGEN = os.environ.get("AKARI_ABLAGEN", "")  # Ordner für die Ablagen neuer Konten (leer = DATA/ablagen)
 MAX_UPLOAD_MB = int(os.environ.get("AKARI_MAX_UPLOAD_MB", "1024"))  # pro hochgeladener Datei
 MAX_UNZIP_MB = int(os.environ.get("AKARI_MAX_UNZIP_MB", "4096"))    # entpackter Inhalt pro ZIP
 

@@ -70,7 +70,8 @@ def _to_user(name: str, u: dict) -> User:
 
 
 def default_root(name: str) -> Path:
-    return C.DATA / "ablagen" / name
+    base = Path(C.ABLAGEN).expanduser() if C.ABLAGEN else C.DATA / "ablagen"
+    return base / name
 
 
 def check_name(name: str) -> str:

@@ -70,7 +70,7 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos), `--backend …`.
 
 ## Umgebungsvariablen
 
-`AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (Konten, Standard `~/.local/share/akari`), `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
+`AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (Konten, Standard `~/.local/share/akari`), `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`), `AKARI_ABLAGEN` (Ordner für die Ablagen neuer Konten, Standard `AKARI_DATA/ablagen`), `AKARI_MAX_UPLOAD_MB` (`1024`), `AKARI_MAX_UNZIP_MB` (`4096`).
 
 ## Tests
 
