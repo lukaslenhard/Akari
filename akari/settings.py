@@ -42,10 +42,19 @@ def abo_available() -> bool:
 
 def api_available() -> bool:
     """Grobe Prüfung ohne Netz: API-Key gesetzt oder `ant auth login`-Profil vorhanden (Inhalt wird nicht gelesen)."""
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+    from . import claude_login
+    if claude_login.api_key() or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
         return True
     cfg = Path(os.environ.get("ANTHROPIC_CONFIG_DIR", Path.home() / ".config" / "anthropic"))
     return any((cfg / "credentials").glob("*.json"))
+
+
+def abo_logged_in() -> bool:
+    """Grobe Prüfung: Token aus der Weboberfläche, CLAUDE_CODE_OAUTH_TOKEN oder eine Claude-Code-Anmeldung."""
+    from . import claude_login
+    if claude_login.oauth_token() or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return True
+    return (Path.home() / ".claude" / ".credentials.json").exists()
 
 
 def backend_order(mode: str | None = None) -> list[str]:
@@ -57,5 +66,6 @@ def backend_order(mode: str | None = None) -> list[str]:
 
 
 def info() -> dict:
-    return {"backend": get_backend(), "locked": bool(C.BACKEND), "abo": abo_available(), "api": api_available(),
+    return {"backend": get_backend(), "locked": bool(C.BACKEND), "abo": abo_available(), "abo_login": abo_logged_in(),
+            "api": api_available(),
             "reihenfolge": backend_order()}

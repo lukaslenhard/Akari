@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from . import config as C
 from . import inbox
 from . import library as L
-from . import settings, users, viewer
+from . import claude_login, settings, users, viewer
 from .naming import ARTEN
 from .organize import ablegen, umkategorisieren, ziel
 from .pipeline import Worker, reset_stuck
@@ -35,6 +35,14 @@ class RelReq(BaseModel):
 
 class SettingsReq(BaseModel):
     backend: str
+
+
+class CodeReq(BaseModel):
+    code: str
+
+
+class KeyReq(BaseModel):
+    key: str
 
 
 class Wahl(BaseModel):
@@ -232,6 +240,52 @@ def create_app(watch: bool = False) -> FastAPI:
         except ValueError as e:
             raise HTTPException(400, str(e))
         return settings.info()
+
+    # ------------------------------------------------ Claude-Zugang (Admin)
+    def _claude_state() -> dict:
+        return claude_login.status() | settings.info()
+
+    def _login_call(fn, *a):
+        try:
+            return fn(*a)
+        except claude_login.LoginError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/claude")
+    def api_claude(request: Request):
+        admin(request)
+        return _claude_state()
+
+    @app.post("/api/claude/abo/start")
+    def api_claude_start(request: Request):
+        admin(request)
+        return {"url": _login_call(claude_login.start)}
+
+    @app.post("/api/claude/abo/code")
+    def api_claude_code(req: CodeReq, request: Request):
+        admin(request)
+        _login_call(claude_login.finish, req.code)
+        return _claude_state()
+
+    @app.post("/api/claude/abo/abbrechen")
+    def api_claude_cancel(request: Request):
+        admin(request)
+        claude_login.cancel()
+        return {"ok": True}
+
+    @app.post("/api/claude/api")
+    def api_claude_key(req: KeyReq, request: Request):
+        admin(request)
+        _login_call(claude_login.set_api_key, req.key)
+        return _claude_state()
+
+    @app.delete("/api/claude/{which}")
+    def api_claude_forget(which: str, request: Request):
+        admin(request)
+        if which not in ("abo", "api"):
+            raise HTTPException(404)
+        claude_login.forget(which)
+        return _claude_state()
 
     @app.get("/api/jobs")
     def api_jobs():

@@ -155,7 +155,11 @@ class ApiBackend:
     name, label = "api", "Claude API"
 
     def __init__(self, client: anthropic.Anthropic | None = None):
-        self.client = client or anthropic.Anthropic()
+        if client is None:
+            from . import claude_login
+            key = claude_login.api_key()
+            client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+        self.client = client
         self.messages: list = []
         self.raw = None
 
@@ -259,6 +263,10 @@ class AboBackend:
             cmd += ["--resume", self.session]
         # API-Zugangsdaten entfernen, damit Claude Code garantiert über das Abo läuft
         env = {k: v for k, v in os.environ.items() if k not in self._STRIP}
+        from . import claude_login
+        token = claude_login.oauth_token()  # über die Weboberfläche eingerichtetes Abo-Token
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
         try:
             p = subprocess.run(cmd, cwd=self.dir, env=env, capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired as e:

@@ -160,6 +160,12 @@
     .card { grid-template-columns: 1fr; } .thumb { display: none; }
     .fields { grid-template-columns: 1fr; }
   }
+  .cl { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+  .cl p { margin: 4px 0 10px; }
+  .clh { display: flex; align-items: center; gap: 10px; } .clh h4 { margin: 0; }
+  .clrow { display: flex; gap: 8px; align-items: center; } .clrow input { flex: 1; min-width: 0; }
+  .cl ol { margin: 6px 0 10px; padding-left: 20px; } .cl a { color: var(--gold); }
+  .chip.ok { color: var(--sage); border-color: var(--sage); }
 </style>
 </head>
 <body>
@@ -180,6 +186,7 @@
     <div class="drop">
       <button id="mPw">Passwort ändern</button>
       <button id="mUsers" hidden>Konten verwalten</button>
+      <button id="mClaude" hidden>Claude verbinden</button>
       <hr>
       <form method="post" action="/logout" style="margin:0"><button>Abmelden</button></form>
     </div>
@@ -250,6 +257,31 @@
     <div class="muted small" id="nuMsg"></div>
   </div>
   <div class="wf"><button class="btn primary" id="nuAdd">Konto anlegen</button></div>
+</div></div>
+
+<!-- Claude verbinden (Admin) -->
+<div class="modal" id="claudeDlg"><div class="win narrow" style="width:min(620px,calc(100vw - 30px))">
+  <div class="wh"><h3>Claude verbinden</h3><span class="muted small">Gilt für alle Konten auf diesem Server.</span><span class="spacer"></span><button class="btn ghost xs" data-close>✕</button></div>
+  <div class="wb">
+    <section class="cl">
+      <div class="clh"><h4>Claude-Abo</h4><span class="chip" id="clAboState"></span></div>
+      <p class="muted small">Füllt über Claude Code mit deinem Abo aus – keine Extrakosten, zählt gegen die Abo-Grenzen. Das Abo ist für eine Person gedacht.</p>
+      <div id="clAboIdle"><button class="btn primary" id="clAboStart">Mit Claude anmelden</button> <button class="btn ghost danger" id="clAboForget" hidden>Abmelden</button></div>
+      <div id="clAboFlow" hidden>
+        <ol class="small">
+          <li><a id="clAboLink" target="_blank" rel="noopener">Bei claude.ai anmelden ↗</a> und den Zugriff erlauben.</li>
+          <li>Den angezeigten Code hier einfügen:</li>
+        </ol>
+        <div class="clrow"><input type="text" id="clAboCode" placeholder="Code von claude.ai" autocomplete="off" spellcheck="false"><button class="btn primary" id="clAboSend">Verbinden</button><button class="btn ghost" id="clAboCancel">Abbrechen</button></div>
+      </div>
+    </section>
+    <section class="cl">
+      <div class="clh"><h4>Claude API</h4><span class="chip" id="clApiState"></span></div>
+      <p class="muted small">Abrechnung nach Verbrauch über die Claude Console (grob 0,20–0,50 $ pro Blatt). Nötig, wenn mehrere Personen ausfüllen.</p>
+      <div class="clrow"><input type="password" id="clApiKey" placeholder="sk-ant-api…" autocomplete="off"><button class="btn" id="clApiSave">Speichern</button><button class="btn ghost danger" id="clApiForget" hidden>Entfernen</button></div>
+    </section>
+    <div class="muted small" id="clMsg"></div>
+  </div>
 </div></div>
 
 <div id="overlay"><div><img src="/logo.svg" alt="">Loslassen – Akari ordnet die Dateien ein</div></div>
@@ -617,13 +649,49 @@ $("#nuAdd").onclick = async () => {
   } catch (e) { $("#nuMsg").textContent = e.message; }
 };
 
+// ------------------------------------------------ Claude verbinden
+$("#mClaude").onclick = () => { $("#claudeDlg").classList.add("show"); $("#clMsg").textContent = ""; loadClaude(); };
+function clFlow(on) { $("#clAboFlow").hidden = !on; $("#clAboIdle").hidden = on; if (on) $("#clAboCode").value = ""; }
+async function loadClaude() {
+  const s = await api("/api/claude");
+  const abo = $("#clAboState"), apiS = $("#clApiState");
+  abo.textContent = !s.abo ? "Claude Code fehlt" : s.abo_token ? "verbunden" + (s.abo_seit ? " seit " + s.abo_seit : "") : s.abo_login ? "über Claude Code angemeldet" : "nicht verbunden";
+  abo.classList.toggle("ok", s.abo && s.abo_login);
+  $("#clAboStart").disabled = !s.abo;
+  $("#clAboForget").hidden = !s.abo_token;
+  apiS.textContent = s.api_key ? "Key …" + s.api_key_ende : s.api ? "über Umgebung angemeldet" : "kein Key";
+  apiS.classList.toggle("ok", s.api);
+  $("#clApiForget").hidden = !s.api_key;
+  loadSettings();
+}
+$("#clAboStart").onclick = async () => {
+  const b = $("#clAboStart"); b.disabled = true; b.textContent = "Starte …"; $("#clMsg").textContent = "";
+  try { const r = await post("/api/claude/abo/start", {}); $("#clAboLink").href = r.url; clFlow(true); window.open(r.url, "_blank", "noopener"); $("#clAboCode").focus(); }
+  catch (e) { $("#clMsg").textContent = e.message; }
+  b.disabled = false; b.textContent = "Mit Claude anmelden";
+};
+$("#clAboSend").onclick = async () => {
+  const b = $("#clAboSend"); b.disabled = true; b.textContent = "Prüfe …"; $("#clMsg").textContent = "";
+  try { await post("/api/claude/abo/code", { code: $("#clAboCode").value }); clFlow(false); toast("Claude-Abo verbunden"); loadClaude(); }
+  catch (e) { $("#clMsg").textContent = e.message; clFlow(false); }
+  b.disabled = false; b.textContent = "Verbinden";
+};
+$("#clAboCode").onkeydown = e => { if (e.key === "Enter") $("#clAboSend").click(); };
+$("#clAboCancel").onclick = async () => { clFlow(false); await post("/api/claude/abo/abbrechen", {}).catch(() => {}); };
+$("#clAboForget").onclick = async () => { if (!confirm("Claude-Abo von Akari trennen?")) return; await api("/api/claude/abo", { method: "DELETE" }); loadClaude(); };
+$("#clApiSave").onclick = async () => {
+  try { await post("/api/claude/api", { key: $("#clApiKey").value }); $("#clApiKey").value = ""; toast("API-Key gespeichert"); loadClaude(); }
+  catch (e) { $("#clMsg").textContent = e.message; }
+};
+$("#clApiForget").onclick = async () => { if (!confirm("API-Key entfernen?")) return; await api("/api/claude/api", { method: "DELETE" }); loadClaude(); };
+
 // ------------------------------------------------ Einstellungen & Aufträge
 async function loadSettings() {
   if (!ME.admin) return;
   const s = await api("/api/settings");
   $("#backendWrap").hidden = false;
   const b = $("#backend"); b.value = s.backend; b.disabled = s.locked;
-  b.querySelector('[value="abo"]').textContent = "Claude-Abo (Claude Code)" + (s.abo ? "" : " – nicht installiert");
+  b.querySelector('[value="abo"]').textContent = "Claude-Abo (Claude Code)" + (!s.abo ? " – nicht installiert" : s.abo_login ? "" : " – nicht angemeldet");
   b.querySelector('[value="api"]').textContent = "Claude API (extra Kosten)" + (s.api ? "" : " – nicht angemeldet");
 }
 $("#backend").onchange = async e => { try { await post("/api/settings", { backend: e.target.value }); } catch (err) { toast(err.message); } loadSettings(); };
@@ -647,6 +715,7 @@ async function refresh() { await loadTree(); await loadJobs(); }
   ME = await api("/api/me");
   $("#userName").textContent = ME.anzeigename;
   $("#mUsers").hidden = !ME.admin;
+  $("#mClaude").hidden = !ME.admin;
   $("#watchInfo").textContent = ME.watch ? "· Ordner „Eingang“ wird überwacht" : "";
   await refresh(); loadSettings();
   items = await api("/api/neu"); updateAddBadge();

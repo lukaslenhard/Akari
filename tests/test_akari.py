@@ -512,3 +512,75 @@ def test_settings(root, monkeypatch):
         settings.set_backend("quatsch")
     monkeypatch.setattr(C, "BACKEND", "abo")
     assert settings.get_backend() == "abo"
+
+
+FAKE_SETUP_TOKEN = r'''#!/usr/bin/env python3
+import sys, os
+assert sys.argv[1:] == ["setup-token"], sys.argv
+assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ and "ANTHROPIC_API_KEY" not in os.environ
+sys.stdout.write("\x1b[1mWelcome\x1b[22m\r\nBrowser didn't open? Use the URL below\r\n\r\n"
+                 "https://claude.ai/oauth/authorize?code=true&state=abc123\r\n\r\nPaste\x1b[1Ccode\x1b[1Chere\r\n> ")
+sys.stdout.flush()
+code = sys.stdin.readline().strip()
+if code != "GOOD#CODE":
+    sys.stdout.write("\r\nOAuth error: Invalid code\r\n"); sys.stdout.flush(); sys.exit(1)
+sys.stdout.write("\r\n\x1b[32m✓ Long-lived authentication token created:\x1b[39m\r\nsk-ant-oat01-" + "x" * 40 + "\r\n")
+sys.stdout.flush()
+import time; time.sleep(30)
+'''
+
+
+def test_claude_login(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import config as C, claude_fill, claude_login, settings
+    from akari.web import create_app
+    exe = tmp_path / "claude"
+    exe.write_text(FAKE_SETUP_TOKEN); exe.chmod(0o755)
+    monkeypatch.setattr(C, "CLAUDE_BIN", str(exe))
+    monkeypatch.setattr(C, "ROOT", tmp_path / "ablage")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setattr(settings.Path, "home", lambda: tmp_path)
+    with TestClient(create_app(watch=False)) as c:
+        c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
+        s = c.get("/api/claude").json()
+        assert s["abo"] and not s["abo_token"] and not s["abo_login"] and not s["api_key"]
+        # falscher Code → Fehler, nichts gespeichert
+        assert c.post("/api/claude/abo/start").json()["url"] == "https://claude.ai/oauth/authorize?code=true&state=abc123"
+        r = c.post("/api/claude/abo/code", json={"code": "nope"})
+        assert r.status_code == 400 and "Invalid code" in r.json()["detail"]
+        assert claude_login.oauth_token() is None
+        # richtiger Code → Token gespeichert, nur für den Dienst lesbar, nie im Browser
+        c.post("/api/claude/abo/start")
+        r = c.post("/api/claude/abo/code", json={"code": "GOOD#CODE"})
+        assert r.status_code == 200, r.text
+        assert r.json()["abo_token"] and r.json()["abo_login"] and "sk-ant" not in r.text
+        assert claude_login.oauth_token() == "sk-ant-oat01-" + "x" * 40
+        assert (C.DATA / "claude.json").stat().st_mode & 0o777 == 0o600
+        # API-Key
+        assert c.post("/api/claude/api", json={"key": "kaputt"}).status_code == 400
+        r = c.post("/api/claude/api", json={"key": "sk-ant-api03-" + "k" * 40})
+        assert r.json()["api_key"] and r.json()["api_key_ende"] == "kkkk" and "sk-ant" not in r.text
+        assert settings.api_available()
+        seen = {}
+        monkeypatch.setattr(claude_fill.anthropic, "Anthropic", lambda **kw: seen.update(kw) or object())
+        claude_fill.ApiBackend()
+        assert seen == {"api_key": "sk-ant-api03-" + "k" * 40}
+        # Abo-Backend bekommt das Token
+        captured = {}
+        def fake_run(cmd, env, **kw):
+            captured.update(env)
+            raise claude_fill.subprocess.TimeoutExpired(cmd, 1)
+        monkeypatch.setattr(claude_fill.subprocess, "run", fake_run)
+        try:
+            claude_fill.AboBackend()._run("x", {}, claude_fill.FillResult(True, ""))
+        except claude_fill.FillError:
+            pass
+        assert captured["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-" + "x" * 40
+        # entfernen, nur Admins
+        assert not c.delete("/api/claude/abo").json()["abo_token"]
+        assert not c.delete("/api/claude/api").json()["api_key"]
+        c.post("/api/users", json={"name": "max", "passwort": "max-pw-12345"})
+        c.post("/logout")
+        _login(c, "max", "max-pw-12345")
+        assert c.get("/api/claude").status_code == 403
+        assert c.post("/api/claude/abo/start").status_code == 403
