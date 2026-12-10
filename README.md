@@ -47,6 +47,13 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 3. Akari legt die Einträge blau über das Original.
 4. Bis zu 2 Prüfrunden mit den gerenderten Seiten.
 
+### Wenn das Internet abbricht
+
+- Das Original bleibt immer unverändert; das ausgefüllte PDF entsteht erst in einem temporären Ordner und wird nur bei Erfolg abgelegt.
+- Bricht die Verbindung **während einer Prüfrunde** ab, sind die Antworten schon fertig: Akari speichert das Blatt trotzdem, mit dem Hinweis „⚠ Nicht geprüft“. Bei Bedarf „Neu ausfüllen“.
+- Bei **Verbindungsfehlern, Serverüberlastung oder Rate-Limit** steht die Datei auf „Fehler – neuer Versuch um HH:MM“ und wird automatisch erneut versucht (nach 2, 5, 10, 20, 30, 60 Minuten; `AKARI_RETRY_MINUTES`). Andere Fehler (Anmeldung, Abo-Grenze, abgelehnte Anfrage) werden nicht automatisch wiederholt.
+- Geplante Neuversuche überleben keinen Neustart des Dienstes; dann „Ausfüllen“ klicken oder `akari scan`.
+
 ## Datenbank
 
 Akari nutzt **eine PostgreSQL-Datenbank** für alles Verwaltende: Konten, Ablagen und ihre Einstellungen, Status und Art jeder Datei, Themen (Lehrjahr), wartende Uploads im Drop-Fenster und globale Einstellungen. Die Dateien selbst bleiben im Dateisystem.
@@ -98,7 +105,7 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos), `--backend …`.
 
 ## Umgebungsvariablen
 
-`AKARI_DATABASE_URL` (Pflicht, PostgreSQL), `AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (weitere Ablagen und Sitzungsschlüssel, Standard `~/.local/share/akari`), `AKARI_COOKIE_SECURE`, `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
+`AKARI_DATABASE_URL` (Pflicht, PostgreSQL; die Kommandozeile liest sie wie der Dienst aus `~/.config/akari.env`, andere Datei über `AKARI_ENV_FILE`), `AKARI_RETRY_MINUTES`, `AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (weitere Ablagen und Sitzungsschlüssel, Standard `~/.local/share/akari`), `AKARI_COOKIE_SECURE`, `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
 
 ## Tests
 

@@ -3,6 +3,7 @@ import os
 import pytest
 
 TEST_DB = os.environ.get("AKARI_TEST_DATABASE_URL", "")
+os.environ["AKARI_ENV_FILE"] = os.devnull  # nie die echte ~/.config/akari.env laden
 
 
 @pytest.fixture(autouse=True)

@@ -4,6 +4,23 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+
+def _load_env_file():
+    """~/.config/akari.env (wie beim systemd-Dienst) auch für die Kommandozeile lesen; echte Umgebungsvariablen gehen vor."""
+    f = Path(os.environ.get("AKARI_ENV_FILE", "~/.config/akari.env")).expanduser()
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env_file()
+
 ROOT = Path(os.environ.get("AKARI_ROOT", "~/Dokumente/Berufsschule")).expanduser().resolve()
 BACKEND = os.environ.get("AKARI_BACKEND", "")  # auto | abo | api (leer = Einstellung aus der Oberfläche)
 CLAUDE_BIN = os.environ.get("AKARI_CLAUDE_BIN", "")  # leer = `claude` aus dem PATH
@@ -11,10 +28,12 @@ ABO_MODEL = os.environ.get("AKARI_ABO_MODEL", "opus")  # Modell-Alias für Claud
 MODEL = os.environ.get("AKARI_MODEL", "claude-opus-5-5")
 EFFORT = os.environ.get("AKARI_EFFORT", "high")  # low | medium | high | xhigh | max
 VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "2"))
+# Wartezeiten (Minuten) für automatische Neuversuche nach Verbindungsfehlern
+RETRY_MINUTES = [float(x) for x in os.environ.get("AKARI_RETRY_MINUTES", "2,5,10,20,30,60").split(",") if x.strip()]
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))
-DATABASE_URL = os.environ.get("AKARI_DATABASE_URL", "")  # leer = SQLite in AKARI_DATA/akari.db; z. B. postgresql+psycopg://user:pw@db/akari
+DATABASE_URL = os.environ.get("AKARI_DATABASE_URL", "")  # PostgreSQL, z. B. postgresql://akari:PASSWORT@127.0.0.1:5432/akari
 COOKIE_SECURE = os.environ.get("AKARI_COOKIE_SECURE", "") in ("1", "true", "yes")  # hinter HTTPS-Proxy einschalten
 
 STATE_DIRNAME = ".akari"

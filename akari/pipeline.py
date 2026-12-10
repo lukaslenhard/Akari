@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import config as C
 from . import library as L
-from .claude_fill import FillError, Filler
+from .claude_fill import FillError, Filler, RetryableFillError
 from .naming import ARTEN
 from .organize import einordnen, umkategorisieren
 
@@ -141,11 +141,15 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
         spec.write_text(json.dumps({
             "quelle": L.rel(moved or p), "backend": result.backend,
             "model": C.MODEL if result.backend == "api" else C.ABO_MODEL, "notes": result.notes, "usage": result.usage,
-            "pruefrunden": result.rounds, "renderer": result.problems,
+            "pruefrunden": result.rounds, "ungeprueft": result.unverified or None, "renderer": result.problems,
             "items": [i.model_dump() for i in result.items], "appendix": [a.model_dump() for a in result.appendix],
         }, ensure_ascii=False, indent=1), encoding="utf-8")
         state.pop(r)
-        state.set(L.rel(dst), "ausgefuellt", result.notes, kosten=cost_s, original=L.rel(moved or p), art="arbeitsblatt")
+        note = result.notes
+        if result.unverified:
+            note = "⚠ Nicht geprüft – Prüfrunde abgebrochen (" + result.unverified[:160] + ")" + (". " + note if note else "")
+            log("Hinweis: ausgefüllt, aber nicht geprüft – bei Bedarf „Neu ausfüllen“")
+        state.set(L.rel(dst), "ausgefuellt", note, kosten=cost_s, original=L.rel(moved or p), art="arbeitsblatt")
         if on_move:
             on_move(dst)
         log(f"Fertig: {L.rel(dst)}" + (f" – Original → {L.rel(moved)}" if moved else "") + (" (über das Abo)" if cost_s == "Abo" else f" (≈ {cost_s})"))
@@ -163,9 +167,9 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
 class Job:
     _ids = itertools.count(1)
 
-    def __init__(self, path: Path, force: bool, thema: str | None = None):
+    def __init__(self, path: Path, force: bool, thema: str | None = None, attempt: int = 0):
         self.id = next(self._ids)
-        self.path, self.force, self.thema = path, force, thema
+        self.path, self.force, self.thema, self.attempt = path, force, thema, attempt
         self.root = L.root()
         self.rel = L.rel(path)
         self.status = "wartet"
@@ -194,13 +198,13 @@ class Worker(threading.Thread):
         with self.lock:
             return [j.to_dict() for j in reversed(self.jobs.values()) if j.root == r]
 
-    def submit(self, path: Path, force: bool = False, thema: str | None = None) -> Job:
+    def submit(self, path: Path, force: bool = False, thema: str | None = None, attempt: int = 0) -> Job:
         r = L.rel(path)
         with self.lock:
             for j in self.jobs.values():
                 if j.rel == r and j.root == L.root() and j.status in ("wartet", "läuft"):
                     return j
-            job = Job(path, force, thema)
+            job = Job(path, force, thema, attempt)
             self.jobs[job.id] = job
             while len(self.jobs) > 200:
                 self.jobs.popitem(last=False)
@@ -233,9 +237,30 @@ class Worker(threading.Thread):
             if not isinstance(e, FillError):
                 traceback.print_exc()
             st = L.State()
-            for r in {orig_rel, job.rel}:
-                if (st.get(r) or {}).get("status") in ("warteschlange", "in_arbeit"):
-                    st.set(r, "fehler", str(e))
+            msg = str(e)
+            retry = isinstance(e, RetryableFillError) and job.attempt < len(C.RETRY_MINUTES)
+            if retry:
+                mins = C.RETRY_MINUTES[job.attempt]
+                when = time.strftime("%H:%M", time.localtime(time.time() + mins * 60))
+                msg += f" – neuer Versuch um {when} ({job.attempt + 1}/{len(C.RETRY_MINUTES)})"
+                log(f"Verbindungsproblem – automatischer neuer Versuch um {when}")
+            elif isinstance(e, RetryableFillError):
+                msg += " – keine weiteren automatischen Versuche, bitte „Ausfüllen“ klicken"
+            for r in {orig_rel, job.rel}:   # fill_file hat evtl. schon „fehler“ gesetzt – Hinweis ergänzen
+                if (st.get(r) or {}).get("status") in ("warteschlange", "in_arbeit", "fehler"):
+                    st.set(r, "fehler", msg)
+            if retry:
+                t = threading.Timer(mins * 60, self._retry, args=(job,))
+                t.daemon = True
+                t.start()
+
+    def _retry(self, job: Job):
+        """Nach Verbindungsfehler: nur erneut einreihen, wenn die Datei noch da ist und weiter auf Fehler steht."""
+        with L.use_root(job.root):
+            p = L.root() / job.rel
+            if not p.exists() or (L.State().get(job.rel) or {}).get("status") != "fehler":
+                return  # inzwischen erledigt, verschoben oder von Hand neu gestartet
+            self.submit(p, force=job.force, thema=None, attempt=job.attempt + 1)
 
 
 def reset_stuck(state: L.State):
