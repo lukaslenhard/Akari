@@ -51,6 +51,16 @@ def api_fill(req: RelReq, request: Request):
     return worker(request).submit(p, force=True).to_dict()
 
 
+@router.post("/api/zusammenfassung")
+def api_zusammenfassung(req: RelReq, request: Request):
+    """Zusammenfassung für ein Thema oder ein Fach im Hintergrund erstellen lassen."""
+    from ..summary import kind_of
+    p = safe_path(req.rel)
+    if kind_of(p) is None:
+        raise HTTPException(400, "Zusammenfassen geht nur für ein Fach oder ein Thema")
+    return worker(request).submit(p, force=True, kind="zusammenfassung").to_dict()
+
+
 @router.post("/api/ignore")
 def api_ignore(req: RelReq):
     p = umkategorisieren(safe_path(req.rel), "skript")

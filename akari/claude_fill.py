@@ -281,9 +281,12 @@ class ApiBackend:
         self.messages = [{"role": "user", "content": _content(pages, prompt)}]  # neuer Kontext ohne Plan-Bilder
         return self._call(REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
+        for name, text in (files or {}).items():
+            prompt += f'\n\n<datei name="{name}">\n{text}\n</datei>'
         self.messages = [{"role": "user", "content": prompt}]
-        return self._call(schema, result, effort=effort, system=ASK_SYSTEM)
+        return self._call(schema, result, effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         pass
@@ -346,8 +349,12 @@ class AboBackend:
     def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
         return self._run(_content(pages, prompt), REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
-        return self._run(prompt, schema, result, effort=effort, system=ASK_SYSTEM)
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
+        # Material geht wie bei der API im Text mit (per stdin, keine Grenze für Kommandozeilen-Argumente)
+        for name, text in (files or {}).items():
+            prompt += f'\n\n<datei name="{name}">\n{text}\n</datei>'
+        return self._run(prompt, schema, result, effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -440,18 +447,30 @@ class Filler:
 
 
 def ask_json(prompt: str, schema: dict, log: Callable[[str], None] = print, effort: str = "medium",
-             backend: str | None = None, client: anthropic.Anthropic | None = None) -> dict:
-    """Reine Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen)."""
+             backend: str | None = None, client: anthropic.Anthropic | None = None,
+             files: dict[str, str] | None = None, system: str = "", usage: dict | None = None) -> dict:
+    """Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen).
+
+    files: zusätzliche Texte (Name → Inhalt); usage: wird mit backend/Token/Kosten befüllt."""
     order = ["api"] if client is not None else settings.backend_order(backend)
+    net = None
     for k, name in enumerate(order):
         b = None
         try:
             b = ApiBackend(client) if name == "api" else AboBackend()
-            return b.ask(prompt, schema, effort, FillResult(is_worksheet=False, reason="", backend=name))
+            res = FillResult(is_worksheet=False, reason="", backend=name)
+            out = b.ask(prompt, schema, effort, res, files=files, system=system)
+            if usage is not None:
+                usage.update(backend=name, tokens=res.usage, kosten=res.cost_usd())
+            return out
         except FillError as e:
+            if isinstance(e, RetryableFillError) and net is None:
+                net = e
             if k + 1 < len(order):
                 log(f"{name} fehlgeschlagen ({e}) – versuche {order[k + 1]} …")
                 continue
+            if net is not None and not isinstance(e, RetryableFillError):
+                raise RetryableFillError(f"{net} (danach: {e})") from e
             raise
         finally:
             if b:

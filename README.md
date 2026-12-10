@@ -73,6 +73,12 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 3. Akari legt die Einträge blau über das Original (`*_ausgefuellt.pdf`), das leere Original wandert nach `Originale/`.
 4. Eine Prüfrunde (mittlerer Effort, ohne den Plan-Kontext): Claude sieht nur die gerenderten Seiten mit Einträgen und meldet Korrekturen für einzelne Einträge.
 
+### Zusammenfassungen
+
+- **✦ Zusammenfassen** im Kopf jedes Themas: Claude liest alle Dateien des Themas (bei Arbeitsblättern die ausgefüllte Version mit Lösungen) und erstellt ein Lern-PDF mit Überblick, Kernaussagen, Fachbegriffen, Merksätzen und Übungsfragen. Es liegt als Skript im Thema (`NN_Zusammenfassung.pdf`).
+- **✦ Fach zusammenfassen** neben dem Fachnamen: Gesamtzusammenfassung aus den Themen-Zusammenfassungen (bzw. den Dateien, wo es noch keine gibt), abgelegt in `00_Zusammenfassung/`.
+- Läuft im Hintergrund unter „Aufträge“, über dasselbe Backend wie das Ausfüllen (Abo oder API). Neu erstellen sichert die alte Version in `.akari/backup/`. Nur lesbarer Text geht an Claude – reine Scans werden übersprungen.
+
 ### Wenn das Internet abbricht
 
 - Das Original bleibt immer unverändert; das ausgefüllte PDF entsteht erst in einem temporären Ordner und wird nur bei Erfolg abgelegt.

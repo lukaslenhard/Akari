@@ -454,7 +454,10 @@ if os.environ.get("FAKE_FAIL"):
 schema = json.loads(a[a.index("--json-schema") + 1])
 props = schema["properties"]
 cwd = pathlib.Path(os.getcwd())
-if "thema" in props:
+if "ueberblick" in props:
+    assert a[a.index("--tools") + 1] == "" and isinstance(msg, str) and '<datei name="' in msg  # Material per stdin
+    out = json.loads(os.environ["FAKE_ZF"])
+elif "thema" in props:
     assert a[a.index("--tools") + 1] == ""
     out = json.loads(os.environ["FAKE_EIN"])
 elif "all_ok" in props:
@@ -870,3 +873,63 @@ def test_fehlerarten():
     from akari.claude_fill import _net_problem
     assert _net_problem("API Error: Connection error.") and _net_problem("request timed out")
     assert not _net_problem("Claude AI usage limit reached") and not _net_problem("Invalid API key")
+
+
+# ------------------------------------------------------------------ Zusammenfassungen
+
+ZF = {"titel": "Zusammenfassung OSI", "ueberblick": "Das OSI-Modell beschreibt Kommunikation in 7 Schichten → Überblick.",
+      "abschnitte": [{"ueberschrift": "Schichten", "punkte": ["Schicht 1 bis 7", "Bitübertragung bis Anwendung"]}],
+      "begriffe": [{"begriff": "OSI", "erklaerung": "Open Systems Interconnection"}],
+      "merke": ["7 Schichten"], "fragen": [{"frage": "Wie viele Schichten?", "antwort": "7"}]}
+
+
+def test_zusammenfassung_thema_und_fach(root, monkeypatch):
+    from akari import claude_fill, settings, summary
+    settings.set_backend("api")
+    fake = FakeClient(ZF, ZF, dict(ZF, titel="Zusammenfassung ITS"))
+    monkeypatch.setattr(claude_fill.anthropic, "Anthropic", lambda *a, **k: fake)
+    t = root / "ITS/01_OSI"
+    f = summary.summarize(t, log=print)
+    assert f == t / "02_Zusammenfassung.pdf" and "Open Systems Interconnection" in pymupdf.open(f)[0].get_text()
+    req = fake.requests[0]
+    assert req["system"] == summary.SYSTEM and "Aufgabe 1: Was bedeutet OSI" in req["messages"][0]["content"]
+    st = L.State().get(L.rel(f))
+    assert st["zusammenfassung"] and st["art"] == "skript" and st["kosten"].endswith("$")
+    # neu erstellen: gleiche Datei, alte Version gesichert, eigene Zusammenfassung nicht als Material
+    assert summary.summarize(t, log=print) == f and not (t / "03_Zusammenfassung.pdf").exists()
+    assert list((root / ".akari/backup").rglob("02_Zusammenfassung.pdf"))
+    assert "<datei name=\"Zusammenfassung" not in fake.requests[1]["messages"][0]["content"]
+    # Fach: nutzt die Themen-Zusammenfassung
+    ff = summary.summarize(root / "ITS", log=print)
+    assert ff == root / "ITS/00_Zusammenfassung/01_Zusammenfassung_ITS.pdf"
+    assert "Thema OSI (Zusammenfassung)" in fake.requests[2]["messages"][0]["content"]
+    tree = {x["name"]: x for x in L.tree(L.State())[0]["themen"]}
+    assert any(d["zusammenfassung"] for d in tree["00_Zusammenfassung"]["dateien"])
+    with pytest.raises(Exception):
+        summary.summarize(root / "ITS/01_OSI/01_Altes_Blatt.pdf", log=print)
+
+
+def test_zusammenfassung_abo_mit_material(root, fake_claude, monkeypatch):
+    from akari import settings, summary
+    settings.set_backend("abo")
+    monkeypatch.setenv("FAKE_ZF", json.dumps(ZF))
+    f = summary.summarize(root / "ITS/01_OSI", log=print)
+    assert f.exists() and L.State().get(L.rel(f))["kosten"] == "Abo"
+    call = json.loads(fake_claude.read_text().splitlines()[-1])
+    assert "--input-format" in call["args"] and not call["images"]
+
+
+def test_zusammenfassung_api_endpunkt(root, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import users, web
+    u = users.create("anna", "geheim123", admin=True, root=root)
+    started = []
+    monkeypatch.setattr(web.Worker, "start", lambda self: None)
+    app = web.create_app(watch=False)
+    with TestClient(app) as c:
+        c.cookies.set("akari_session", users.make_session(u))
+        monkeypatch.setattr(web.Worker, "submit", lambda self, p, force=False, kind="ausfuellen", **k: started.append((p, kind)) or SimpleNamespace(to_dict=lambda: {"ok": 1}))
+        assert c.post("/api/zusammenfassung", json={"rel": "ITS/01_OSI"}).status_code == 200
+        assert c.post("/api/zusammenfassung", json={"rel": "ITS"}).status_code == 200
+        assert c.post("/api/zusammenfassung", json={"rel": "ITS/01_OSI/01_Altes_Blatt.pdf"}).status_code == 400
+    assert started == [(root / "ITS/01_OSI", "zusammenfassung"), (root / "ITS", "zusammenfassung")]
