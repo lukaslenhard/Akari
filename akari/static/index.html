@@ -45,7 +45,7 @@
   .drop button:hover { background: var(--surface); }
   .drop hr { border: 0; border-top: 1px solid var(--line); margin: 5px 2px; }
   /* ---------- Layout */
-  main { display: grid; grid-template-columns: 210px minmax(380px, 1fr) minmax(400px, 47%); height: calc(100vh - 50px); }
+  main { display: grid; grid-template-columns: 210px minmax(380px, 1fr) minmax(400px, 47%); grid-template-rows: minmax(0, 1fr); height: calc(100vh - 50px); }
   main.noview { grid-template-columns: 210px 1fr 0; }
   nav { overflow: auto; padding: 10px 8px; background: color-mix(in srgb, var(--mantle) calc(var(--glass) * 60%), transparent); border-right: 1px solid var(--line); }
   nav h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--subtext); margin: 6px 10px 6px; font-weight: 600; }
@@ -124,7 +124,7 @@
   .tile .meta .art, .tile .meta .chip { font-size: 10.5px; padding: 0 6px; }
   .tile .btn.primary { justify-content: center; }
   /* ---------- Viewer */
-  aside#view { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; background: color-mix(in srgb, var(--base) 60%, transparent); }
+  aside#view { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: color-mix(in srgb, var(--base) 60%, transparent); }
   #view .bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
   #view .title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 120px; }
   .switch { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; font-size: 12.5px; }
@@ -134,7 +134,7 @@
   .switch input:checked + .tr { background: var(--sage); }
   .switch input:checked + .tr::after { left: 17px; background: var(--base); }
   .switch.dis { opacity: .4; cursor: default; }
-  #pages { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  #pages { flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
   #pages img { max-width: 100%; background: #fff; border-radius: 3px; box-shadow: 0 6px 24px rgba(0,0,0,.35); display: block; }
   #pages .lbl { font-size: 11.5px; color: var(--subtext); margin-top: -6px; }
   #pages .msg { color: var(--subtext); padding: 40px 10px; text-align: center; }
@@ -182,6 +182,10 @@
   #jobs .job .top { display: flex; gap: 8px; align-items: center; }
   #jobs .job .rel { flex: 1; word-break: break-all; }
   #jobs pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 11.5px; color: var(--subtext); max-height: 160px; overflow: auto; }
+  #toast button { margin-left: 12px; }
+  .tile .pv .del { position: absolute; bottom: 4px; left: 4px; opacity: 0; transition: opacity .1s; }
+  .tile:hover .pv .del, .tile.active .pv .del { opacity: 1; }
+  .btn.danger:hover { border-color: var(--red); color: var(--red); }
   #toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 9px 16px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 10px 30px rgba(0,0,0,.4); display: none; z-index: 60; }
   table.users { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   table.users td, table.users th { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
@@ -233,6 +237,7 @@
       <button class="btn xs" id="zoomIn" title="größer">+</button>
       <a class="btn xs" id="openRaw" target="_blank" title="Datei öffnen/herunterladen">Öffnen</a>
       <button class="btn xs" id="vEdit">Bearbeiten</button>
+      <button class="btn xs danger" id="vDel" title="In den Papierkorb legen">Löschen</button>
       <button class="btn xs primary" id="refill">Ausfüllen</button>
       <button class="btn xs ghost" id="vClose">✕</button>
     </div>
@@ -324,7 +329,11 @@ async function api(path, opts) {
   return r.json();
 }
 const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-function toast(msg) { const t = $("#toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
+function toast(msg, action) {   // action: [Beschriftung, Funktion] – z. B. Rückgängig
+  const t = $("#toast"); t.replaceChildren(msg);
+  if (action) t.append(el("button", { class: "btn xs primary", onclick: () => { t.style.display = "none"; action[1](); } }, action[0]));
+  t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", action ? 9000 : 3500);
+}
 const display = n => (n || "").replace(/^\d{2,3}_/, "").replace(/_/g, " ");
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest(".modal").classList.remove("show"));
 document.querySelectorAll(".modal").forEach(m => m.addEventListener("mousedown", e => { if (e.target === m) m.classList.remove("show"); }));
@@ -400,6 +409,19 @@ async function summarize(rel, exists, what) {
   try { await post("/api/zusammenfassung", { rel }); zfBusy.add(rel); renderList(); openJobs(); loadJobs(); } catch (e) { toast(e.message); }
 }
 const zfChip = d => d.zusammenfassung ? el("span", { class: "chip zf" }, "✦ Zusammenfassung") : el("span", { class: "art " + d.art }, ARTEN[d.art]);
+async function delFile(d) {
+  const what = d.filled && d.original ? `„${d.name}“ löschen?\n\nDie ausgefüllte Version und das leere Original kommen in den Papierkorb (.akari/papierkorb).`
+    : `„${d.name}“ löschen?\n\n${d.typ === "ordner" ? "Der Ordner" : "Die Datei"} kommt in den Papierkorb (.akari/papierkorb).`;
+  if (!confirm(what)) return;
+  try {
+    const r = await post("/api/loeschen", { rel: d.filled || d.rel });
+    if (current && current.key === (d.filled || d.rel)) $("#vClose").click();
+    await loadTree();
+    toast(`„${d.name}“ gelöscht`, ["Rückgängig", async () => {
+      try { await post("/api/wiederherstellen", { id: r.id }); await loadTree(); toast(`„${d.name}“ wiederhergestellt`); } catch (e) { toast(e.message); }
+    }]);
+  } catch (e) { toast(e.message); }
+}
 const canFill = d => d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status);
 function fileTile(d, t, f) {
   const key = d.filled || d.rel, active = current && current.key === key;
@@ -412,7 +434,8 @@ function fileTile(d, t, f) {
   } else pv.append(icon);
   pv.append(d.nr != null ? el("span", { class: "rn" }, String(d.nr).padStart(2, "0")) : "",
     d.filled ? el("span", { class: "done", title: "Ausgefüllt" }, "✅") : "",
-    el("button", { class: "btn xs edit", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"));
+    el("button", { class: "btn xs edit", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"),
+    el("button", { class: "btn xs del danger", title: "Löschen (Papierkorb)", onclick: e => { e.stopPropagation(); delFile(d); } }, "🗑"));
   const showStatus = !d.filled && (d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status));
   const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : "";
   return el("div", { class: "tile" + (active ? " active" : ""), title: d.name + (note ? "\n" + note : ""), onclick: () => openFile(d) },
@@ -426,7 +449,8 @@ function fileRow(d, t, f) {
   const acts = [];
   const fillBtn = canFill(d)
     ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null;
-  acts.push(el("button", { class: "btn xs", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"));
+  acts.push(el("button", { class: "btn xs", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"),
+    el("button", { class: "btn xs danger", title: "Löschen (Papierkorb)", onclick: e => { e.stopPropagation(); delFile(d); } }, "🗑"));
   const showStatus = d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status);
   const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : null;
   return el("div", { class: "row" + (active ? " active" : ""), onclick: () => openFile(d) },
@@ -477,6 +501,7 @@ $("#zoomIn").onclick = () => { zoom = Math.min(1800, zoom + 140); localStorage.s
 $("#zoomOut").onclick = () => { zoom = Math.max(300, zoom - 140); localStorage.setItem("ak_zoom", zoom); renderPages(); };
 $("#vClose").onclick = () => { current = null; view = null; $("#main").classList.add("noview"); $("#pages").replaceChildren(); renderList(); };
 $("#refill").onclick = () => current && fill(current.doc.original, !!current.doc.filled);
+$("#vDel").onclick = () => current && delFile(current.doc);
 $("#vEdit").onclick = () => { if (!current) return; const f = findFach(sel); const t = f && f.themen.find(t => t.dateien.includes(current.doc)); openEditor(current.doc, t, f); };
 document.addEventListener("keydown", e => { if (e.key === "Escape") { const m = document.querySelector(".modal.show"); if (m) m.classList.remove("show"); else if (current) $("#vClose").click(); } });
 

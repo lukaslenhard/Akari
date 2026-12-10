@@ -29,6 +29,10 @@ DEFAULT_PALETTE = {"base": "0b0e13", "mantle": "191c20", "surface": "272a2f", "o
                    "red": "d05a69", "sage": "90b07a", "ash": "5f6369", "bronze": "657e9f", "app_glass": 0.78}
 
 
+class IdReq(BaseModel):
+    id: str
+
+
 class RelReq(BaseModel):
     rel: str
 
@@ -281,6 +285,23 @@ def create_app(watch: bool = False) -> FastAPI:
         if not p.is_file():
             raise HTTPException(404, "Datei nicht gefunden")
         return worker.submit(p, force=True).to_dict()
+
+    @app.post("/api/loeschen")
+    def api_loeschen(req: RelReq):
+        """In den Papierkorb (.akari/papierkorb) – mit Rückgängig."""
+        from . import trash
+        try:
+            return trash.delete(_path(req.rel), busy=worker.busy())
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/wiederherstellen")
+    def api_wiederherstellen(req: IdReq):
+        from . import trash
+        try:
+            return {"pfade": trash.restore(req.id)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/api/zusammenfassung")
     def api_zusammenfassung(req: RelReq):

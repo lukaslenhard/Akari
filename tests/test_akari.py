@@ -670,3 +670,46 @@ def test_zusammenfassung_api_endpunkt(root, monkeypatch):
         assert c.post("/api/zusammenfassung", json={"rel": "ITS"}).status_code == 200
         assert c.post("/api/zusammenfassung", json={"rel": "ITS/01_OSI/01_Altes_Blatt.pdf"}).status_code == 400
     assert started == [(root / "ITS/01_OSI", "zusammenfassung"), (root / "ITS", "zusammenfassung")]
+
+
+# ------------------------------------------------------------------ Löschen
+
+def test_loeschen_und_wiederherstellen(root):
+    from akari import trash
+    from akari.claude_fill import Filler
+    from akari.pipeline import fill_file
+    p = root / "ITS/01_OSI/01_Altes_Blatt.pdf"
+    fill_file(p, log=print, filler=Filler(log=print, client=FakeClient(PLAN, REVIEW_OK)))
+    filled = next(root.rglob("*_ausgefuellt.pdf"))
+    orig = root / "ITS/Originale/01_OSI/01_Altes_Blatt.pdf"
+    assert orig.exists() and L.State().get(L.rel(filled))
+    r = trash.delete(filled)
+    assert not filled.exists() and not orig.exists() and not L.State().get(L.rel(filled))
+    assert sorted(r["pfade"]) == sorted([L.rel(filled), L.rel(orig)])
+    assert not (root / "ITS/01_OSI").exists()                       # leeres Thema aufgeräumt
+    assert (root / ".akari/papierkorb" / r["id"] / "dateien" / L.rel(filled)).exists()
+    trash.restore(r["id"])
+    assert filled.exists() and orig.exists() and L.State().get(L.rel(filled))["status"] == "ausgefuellt"
+    assert not (root / ".akari/papierkorb" / r["id"]).exists()
+    with pytest.raises(ValueError):
+        trash.restore(r["id"])
+    with pytest.raises(ValueError):
+        trash.delete(root / "ITS")                                   # ganzes Fach nicht
+    with pytest.raises(ValueError):
+        trash.delete(filled, busy={L.rel(filled)})                   # läuft gerade
+
+
+def test_loeschen_api(root, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import users, web
+    u = users.create("anna", "geheim123", admin=True, root=root)
+    monkeypatch.setattr(web.Worker, "start", lambda self: None)
+    with TestClient(web.create_app(watch=False)) as c:
+        c.cookies.set("akari_session", users.make_session(u))
+        r = c.post("/api/loeschen", json={"rel": "ITS/01_OSI/01_Altes_Blatt.pdf"})
+        assert r.status_code == 200 and not (root / "ITS/01_OSI/01_Altes_Blatt.pdf").exists()
+        assert c.post("/api/loeschen", json={"rel": "../etwas"}).status_code in (400, 403, 404)
+        assert c.post("/api/loeschen", json={"rel": ".akari"}).status_code in (400, 403, 404)
+        assert c.post("/api/wiederherstellen", json={"id": r.json()["id"]}).status_code == 200
+        assert (root / "ITS/01_OSI/01_Altes_Blatt.pdf").exists()
+        assert c.post("/api/wiederherstellen", json={"id": "../../x"}).status_code == 400
