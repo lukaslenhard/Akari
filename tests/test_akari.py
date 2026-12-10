@@ -62,7 +62,10 @@ class FakeClient:
 
     def _stream(self, **kw):
         self.requests.append(kw)
-        return FakeStream(self.payloads.pop(0))
+        p = self.payloads.pop(0)
+        if isinstance(p, BaseException):  # z. B. Verbindungsabbruch simulieren
+            raise p
+        return FakeStream(p)
 
 
 ITEMS = [
@@ -817,3 +820,53 @@ def test_eingang_nur_mit_ueberwachung(tmp_path, monkeypatch):
         c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
         assert c.get("/api/me").json()["watch"] is False
     assert (tmp_path / "ablage").is_dir() and not (tmp_path / "ablage" / "Eingang").exists()
+
+
+# ------------------------------------------------------------------ Verbindungsabbrüche
+
+def _offline():
+    import anthropic, httpx
+    return anthropic.APIConnectionError(request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+
+
+def test_pruefrunde_abgebrochen_ergebnis_bleibt(root):
+    """Netz weg in der Prüfrunde: die fertigen Antworten werden trotzdem gespeichert, mit Hinweis."""
+    from akari.claude_fill import Filler
+    from akari.pipeline import fill_file
+    p = root / "ITS/01_OSI/01_Altes_Blatt.pdf"
+    assert fill_file(p, log=print, filler=Filler(log=print, client=FakeClient(PLAN, _offline()))) == "ausgefuellt"
+    filled = next(root.rglob("*_ausgefuellt.pdf"))
+    assert "Open Systems Interconnection" in pymupdf.open(filled)[0].get_text()
+    st = L.State().get(L.rel(filled))
+    assert st["status"] == "ausgefuellt" and st["note"].startswith("⚠ Nicht geprüft") and "Alles beantwortet" in st["note"]
+
+
+def test_verbindungsfehler_automatischer_neuversuch(root, monkeypatch):
+    """Netz weg beim Planen: Status Fehler mit Uhrzeit, später automatisch erneut – dann erfolgreich."""
+    from akari import claude_fill, settings
+    from akari.pipeline import Worker
+    settings.set_backend("api")
+    fake = FakeClient(_offline(), PLAN, REVIEW_OK)
+    monkeypatch.setattr(claude_fill.anthropic, "Anthropic", lambda *a, **k: fake)
+    monkeypatch.setattr(C, "RETRY_MINUTES", [0.02])          # 1,2 s statt Minuten
+    L.baseline(L.State())
+    p = root / "ITS/01_OSI/01_Altes_Blatt.pdf"; r = L.rel(p)
+    w = Worker(); w.start()
+    job = w.submit(p, force=True)
+    seen_retry_note = False
+    for _ in range(200):
+        st = L.State().get(r) or {}
+        seen_retry_note |= st.get("status") == "fehler" and "neuer Versuch um" in st.get("note", "")
+        done = [f for f in root.rglob("*_ausgefuellt.pdf") if (L.State().get(L.rel(f)) or {}).get("status") == "ausgefuellt"]
+        if done:
+            break
+        time.sleep(0.1)
+    assert seen_retry_note and job.status == "fehler"
+    filled = next(root.rglob("*_ausgefuellt.pdf"))
+    assert L.State().get(L.rel(filled))["status"] == "ausgefuellt" and len(fake.requests) == 3
+
+
+def test_fehlerarten():
+    from akari.claude_fill import _net_problem
+    assert _net_problem("API Error: Connection error.") and _net_problem("request timed out")
+    assert not _net_problem("Claude AI usage limit reached") and not _net_problem("Invalid API key")

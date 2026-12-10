@@ -97,7 +97,7 @@ def test_review_failure_keeps_rendered_result(root):
     dst = root / "out.pdf"
     res = f.fill(str(root / SHEET), str(dst), "x")
     assert dst.exists() and len(res.items) == 3 and len(client.requests) == 2
-    assert "Prüfung" in res.notes
+    assert "Verbindung" in res.unverified  # Hinweis „⚠ Nicht geprüft“ setzt fill_file daraus
 
 
 def test_streaming_api_error_becomes_fillerror(root):
