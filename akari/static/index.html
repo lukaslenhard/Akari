@@ -54,7 +54,7 @@
   nav button.sel { background: color-mix(in srgb, var(--ember) 16%, transparent); color: var(--gold); font-weight: 600; }
   nav .count { margin-left: auto; font-size: 11.5px; color: var(--subtext); }
   nav .badge { background: color-mix(in srgb, var(--gold) 20%, transparent); color: var(--gold); border-radius: 9px; padding: 0 6px; font-size: 11px; }
-  section#list { overflow: auto; padding: 16px 20px 100px; }
+  section#list { overflow: auto; padding: 16px 20px 100px; container-type: inline-size; container-name: liste; }
   .fachhead { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
   .fachhead h2 { margin: 0; font-size: 21px; }
   .fachhead input { width: 200px; }
@@ -91,11 +91,17 @@
   .vtoggle button { border: 0; background: none; padding: 4px 10px; cursor: pointer; color: var(--subtext); font-size: 12.5px; }
   .vtoggle button + button { border-left: 1px solid var(--line); }
   .vtoggle button.on { background: color-mix(in srgb, var(--ember) 16%, transparent); color: var(--gold); font-weight: 600; }
-  .topics.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 12px; align-items: start; }
+  /* Spaltenzahl nach verfügbarer Breite der Liste (nicht des Fensters) – passt sich auch dem offenen Viewer an */
+  .topics.tiles { --cols: 1; display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 12px; align-items: start; }
+  @container liste (min-width: 720px)  { .topics.tiles { --cols: 2; } }
+  @container liste (min-width: 1200px) { .topics.tiles { --cols: 3; } }
+  @container liste (min-width: 1900px) { .topics.tiles { --cols: 4; } }
+  @container liste (min-width: 2600px) { .topics.tiles { --cols: 5; } }
+  @container liste (min-width: 3300px) { .topics.tiles { --cols: 6; } }
   .topics.tiles .topic { margin-bottom: 0; }
   .topics.tiles .thead { flex-wrap: wrap; row-gap: 5px; }
   .topics.tiles .thead .tt { white-space: normal; }
-  .ftiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; padding: 8px 0 2px; }
+  .ftiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(clamp(112px, 7.5cqi, 170px), 1fr)); gap: 8px; padding: 8px 0 2px; }
   .tile { display: flex; flex-direction: column; gap: 5px; padding: 6px; border-radius: 10px; border: 1px solid var(--line); min-width: 0;
     background: color-mix(in srgb, var(--base) 35%, transparent); cursor: pointer; transition: border-color .1s, transform .1s; }
   .tile:hover { border-color: color-mix(in srgb, var(--ember) 55%, var(--line)); transform: translateY(-1px); }
@@ -379,7 +385,7 @@ function fileTile(d, t, f) {
   const icon = d.typ === "ordner" ? "📁" : ICON[d.typ] || "📎";
   const pv = el("div", { class: "pv" });
   if (d.viewable || d.filled) {   // Vorschau der ersten Seite (zwischengespeichert)
-    const img = el("img", { loading: "lazy", alt: "", src: `/render?rel=${encodeURIComponent(d.filled || d.rel)}&p=0&w=300` });
+    const img = el("img", { loading: "lazy", alt: "", src: `/render?rel=${encodeURIComponent(d.filled || d.rel)}&p=0&w=${devicePixelRatio > 1.2 ? 500 : 300}` });
     img.onerror = () => img.replaceWith(icon);
     pv.append(img);
   } else pv.append(icon);
