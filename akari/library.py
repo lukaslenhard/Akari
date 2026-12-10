@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import json
 import re
 import shutil
 import subprocess
@@ -87,9 +86,29 @@ def is_hidden(p: Path) -> bool:
     return any(x.startswith(".") for x in p.resolve().relative_to(root()).parts)
 
 
+_aid_cache: dict[str, int] = {}
+_settings_cache: dict[int, tuple[float, dict]] = {}
+
+
+def ablage() -> int:
+    """Datenbank-ID der aktuellen Ablage."""
+    from . import db
+    key = f"{db.url()}|{root()}"
+    aid = _aid_cache.get(key)
+    if aid is None:
+        aid = _aid_cache[key] = db.ablage_id(root())
+    return aid
+
+
 def ablage_settings() -> dict:
-    f = state_dir() / "ablage.json"
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    from . import db
+    aid = ablage()
+    hit = _settings_cache.get(aid)
+    if hit and time.time() - hit[0] < 5:
+        return hit[1]
+    s = db.ablage_row(aid)["settings"] or {}
+    _settings_cache[aid] = (time.time(), s)
+    return s
 
 
 def ausgenommen() -> set[str]:
@@ -98,10 +117,10 @@ def ausgenommen() -> set[str]:
 
 
 def set_ausgenommen(names: list[str]):
-    f = state_dir() / "ablage.json"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(ablage_settings() | {"ausgenommen": sorted(set(names))}, ensure_ascii=False, indent=1),
-                 encoding="utf-8")
+    from . import db
+    s = dict(ablage_settings()) | {"ausgenommen": sorted(set(names))}
+    db.update_ablage(ablage(), settings=s)
+    _settings_cache.pop(ablage(), None)
 
 
 @dataclass
@@ -244,83 +263,147 @@ def topics(fach: Path) -> list[Path]:
 # ---------------------------------------------------------------- Status
 
 class State:
-    """Pro Ablage: Bearbeitungsstand und Art jeder Datei (.akari/state.json) und Angaben zu Themen."""
+    """Bearbeitungsstand und Art jeder Datei sowie Angaben zu Themen – in der Datenbank (Tabellen dateien/themen).
 
-    _insts: dict[Path, "State"] = {}
+    get()/thema() lesen direkt aus der Datenbank; preload() holt alles auf einmal (für Übersichten)."""
 
-    def __new__(cls):
-        # ein gemeinsamer Stand pro Ablage und Prozess (Web, Worker und Überwachung teilen ihn)
-        path = state_dir() / "state.json"
-        with _lock:
-            inst = cls._insts.get(path)
-            if inst is None:
-                inst = super().__new__(cls)
-                inst.path = path
-                inst.data = {"files": {}, "themen": {}}
-                if path.exists():
-                    inst.data = json.loads(path.read_text(encoding="utf-8"))
-                    inst.data.setdefault("themen", {})
-                cls._insts[path] = inst
-            return inst
+    def __init__(self):
+        self.aid = ablage()
+        self._files: dict[str, dict] | None = None
+        self._themen: dict[str, dict] | None = None
 
     @classmethod
     def reset(cls):
-        cls._insts.clear()
+        _aid_cache.clear()
+        _settings_cache.clear()
+
+    def preload(self) -> "State":
+        from . import db
+        from sqlalchemy import select
+        with db.engine().connect() as c:
+            self._files = {r["rel"]: db.file_entry(r) for r in
+                           c.execute(select(db.dateien).where(db.dateien.c.ablage_id == self.aid)).mappings()}
+            self._themen = {r["rel"]: _thema_entry(r) for r in
+                            c.execute(select(db.themen).where(db.themen.c.ablage_id == self.aid)).mappings()}
+        return self
 
     @property
     def initialized(self) -> bool:
-        return self.path.exists()
+        from . import db
+        return bool(db.ablage_row(self.aid)["eingerichtet"])
+
+    def mark_initialized(self):
+        from . import db
+        db.update_ablage(self.aid, eingerichtet=True)
+
+    def files(self) -> dict[str, dict]:
+        if self._files is None:
+            self.preload()
+        return dict(self._files)
 
     def get(self, relpath: str) -> dict | None:
-        return self.data["files"].get(relpath)
+        if self._files is not None:
+            return self._files.get(relpath)
+        from . import db
+        from sqlalchemy import select
+        t = db.dateien
+        with db.engine().connect() as c:
+            row = c.execute(select(t).where(t.c.ablage_id == self.aid, t.c.rel == relpath)).mappings().first()
+        return db.file_entry(row) if row else None
+
+    def _put(self, c, relpath: str, entry: dict):
+        from . import db
+        db.upsert(c, db.dateien, db.file_row(self.aid, relpath, entry), ["ablage_id", "rel"])
+        if self._files is not None:
+            self._files[relpath] = entry
 
     def set(self, relpath: str, status: str, note: str = "", **extra):
         """Status setzen; eine schon bekannte Art bleibt erhalten, wenn keine neue angegeben ist."""
-        with _lock:
-            old = self.data["files"].get(relpath) or {}
-            entry = {"status": status, "note": note, "ts": time.strftime("%Y-%m-%d %H:%M"), **extra}
-            if "art" not in entry and old.get("art"):
-                entry["art"] = old["art"]
-            self.data["files"][relpath] = entry
-            self.save()
+        from . import db
+        entry = {"status": status, "note": note, "ts": time.strftime("%Y-%m-%d %H:%M"), **extra}
+        with _lock, db.engine().begin() as c:
+            if "art" not in entry:
+                old = self.get(relpath) or {}
+                if old.get("art"):
+                    entry["art"] = old["art"]
+            self._put(c, relpath, entry)
+
+    def set_many(self, entries: dict[str, dict]):
+        from . import db
+        if not entries:
+            return
+        with _lock, db.engine().begin() as c:
+            rows = [db.file_row(self.aid, r, e) for r, e in entries.items()]
+            for i in range(0, len(rows), 500):
+                db.upsert(c, db.dateien, rows[i:i + 500], ["ablage_id", "rel"])
+        if self._files is not None:
+            self._files.update(entries)
 
     def set_art(self, relpath: str, art: str):
+        from . import db
         if art not in ARTEN:
             raise ValueError(f"unbekannte Art: {art}")
-        with _lock:
-            e = self.data["files"].setdefault(relpath, {"status": "einsortiert", "note": "", "ts": time.strftime("%Y-%m-%d %H:%M")})
-            e["art"] = art
-            self.save()
+        with _lock, db.engine().begin() as c:
+            e = self.get(relpath) or {"status": "einsortiert", "note": "", "ts": time.strftime("%Y-%m-%d %H:%M")}
+            self._put(c, relpath, {**e, "art": art})
 
     def thema(self, relpath: str) -> dict:
-        return self.data["themen"].get(relpath, {})
+        if self._themen is not None:
+            return self._themen.get(relpath, {})
+        from . import db
+        from sqlalchemy import select
+        t = db.themen
+        with db.engine().connect() as c:
+            row = c.execute(select(t).where(t.c.ablage_id == self.aid, t.c.rel == relpath)).mappings().first()
+        return _thema_entry(row) if row else {}
 
     def set_thema(self, relpath: str, **values):
-        with _lock:
-            self.data["themen"].setdefault(relpath, {}).update(values)
-            self.save()
+        from . import db
+        t = db.themen
+        with _lock, db.engine().begin() as c:
+            cur = self.thema(relpath) | values
+            db.upsert(c, t, {"ablage_id": self.aid, "rel": relpath, "lehrjahr": cur.get("lehrjahr"),
+                             "extra": {k: v for k, v in cur.items() if k != "lehrjahr"} or None}, ["ablage_id", "rel"])
+        if self._themen is not None:
+            self._themen[relpath] = cur
 
     def pop(self, relpath: str) -> dict | None:
-        with _lock:
-            v = self.data["files"].pop(relpath, None)
-            self.save()
-            return v
+        from . import db
+        t = db.dateien
+        with _lock, db.engine().begin() as c:
+            v = self.get(relpath)
+            c.execute(t.delete().where(t.c.ablage_id == self.aid, t.c.rel == relpath))
+        if self._files is not None:
+            self._files.pop(relpath, None)
+        return v
 
     def rename(self, old: str, new: str):
         """Einträge (auch alle darunter liegenden, falls Ordner) auf neuen Pfad umschreiben."""
-        with _lock:
-            for table in (self.data["files"], self.data["themen"]):
-                for k in list(table):
-                    if k == old or k.startswith(old + "/"):
-                        table[new + k[len(old):]] = table.pop(k)
-            self.save()
+        from . import db
+        from sqlalchemy import or_, select
+        with _lock, db.engine().begin() as c:
+            for t in (db.dateien, db.themen):
+                hit = or_(t.c.rel == old, t.c.rel.startswith(old + "/", autoescape=True))
+                rels = [r for (r,) in c.execute(select(t.c.rel).where(t.c.ablage_id == self.aid, hit))]
+                targets = {r: new + r[len(old):] for r in rels}
+                if not targets:
+                    continue
+                stale = [n for n in targets.values() if n not in targets]
+                if stale:
+                    c.execute(t.delete().where(t.c.ablage_id == self.aid, t.c.rel.in_(stale)))
+                tmp = {r: f"//akari-tmp/{i}" for i, r in enumerate(rels)}      # zweistufig: keine Schlüssel-Kollisionen
+                for r, x in tmp.items():
+                    c.execute(t.update().where(t.c.ablage_id == self.aid, t.c.rel == r).values(rel=x))
+                for r, x in tmp.items():
+                    c.execute(t.update().where(t.c.ablage_id == self.aid, t.c.rel == x).values(rel=targets[r]))
+        self._files = self._themen = None      # Zwischenspeicher verwerfen
 
-    def save(self):
-        with _lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(self.path)
+
+def _thema_entry(row) -> dict:
+    d = dict(row["extra"] or {})
+    if row["lehrjahr"] is not None:
+        d["lehrjahr"] = row["lehrjahr"]
+    return d
 
 
 def art_of(p: Path, state: State) -> str:
@@ -373,19 +456,21 @@ def candidates() -> list[Path]:
 
 def baseline(state: State) -> int:
     """Erster Start: vorhandene Dateien als 'bestand' merken, damit nur NEUE automatisch bearbeitet werden."""
-    n = 0
+    known = state.files()
+    neu = {}
     for p in candidates():
         r = rel(p)
-        if not state.get(r):
-            state.data["files"][r] = {"status": "bestand", "note": "war beim Einrichten schon da", "ts": time.strftime("%Y-%m-%d %H:%M")}
-            n += 1
-    state.save()
+        if r not in known:
+            neu[r] = {"status": "bestand", "note": "war beim Einrichten schon da", "ts": time.strftime("%Y-%m-%d %H:%M")}
+    state.set_many(neu)
+    state.mark_initialized()
     eingang().mkdir(parents=True, exist_ok=True)
-    return n
+    return len(neu)
 
 
 def pending(state: State) -> list[Path]:
-    return [p for p in candidates() if not state.get(rel(p))]
+    known = State().files()
+    return [p for p in candidates() if rel(p) not in known]
 
 
 # ---------------------------------------------------------------- Übersicht
@@ -439,6 +524,7 @@ def topic_entry(t: Path | None, fach: Path, state: State, busy: set[str]) -> dic
 
 
 def tree(state: State, busy: set[str] = frozenset()) -> list[dict]:
+    state = State().preload()
     out = []
     for fach in faecher():
         themen = [topic_entry(t, fach, state, busy) for t in topics(fach)]

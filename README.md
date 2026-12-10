@@ -11,9 +11,9 @@ Schulablage für Berufsschüler aus dem Hotaru-Universum: Akari (灯, „Licht�
 Eingang/                                     ← einfach Dateien hineinlegen – werden automatisch einsortiert
 ```
 
-- Ein Fach ist nur nach **Themen** (Unterrichtseinheiten) unterteilt. Die **Art** jeder Datei (Arbeitsblatt, Skript, Material) und das **Lehrjahr** eines Themas stehen in `.akari/state.json` und erscheinen in der Oberfläche als Markierung.
+- Ein Fach ist nur nach **Themen** (Unterrichtseinheiten) unterteilt. Die **Art** jeder Datei (Arbeitsblatt, Skript, Material) und das **Lehrjahr** eines Themas stehen in der Datenbank und erscheinen in der Oberfläche als Markierung.
 - Namen sind einheitlich: `NN_` fortlaufend, Wörter mit `_`, ohne Sonderzeichen, Lehrerkürzel oder Versionen.
-- Ordner, die kein Fach sind (z. B. `Riedenburg`), stehen in `.akari/ablage.json` unter `ausgenommen` und werden nie angefasst.
+- Ordner, die kein Fach sind (z. B. `Riedenburg`), stehen in den Einstellungen der Ablage (Datenbank) unter `ausgenommen` und werden nie angefasst.
 
 ## Oberfläche
 
@@ -27,7 +27,7 @@ Eingang/                                     ← einfach Dateien hineinlegen –
 
 - Das **erste Konto** legt man unter http://localhost:8765/setup an. Es wird Admin und bekommt die vorhandene Ablage (`AKARI_ROOT`, Standard `~/Dokumente/Berufsschule`).
 - Weitere Konten bekommen eine eigene leere Ablage unter `~/.local/share/akari/ablagen/<name>`.
-- Konten liegen in `~/.local/share/akari/users.json`, Passwörter nur als scrypt-Hash. Sitzungen sind signierte Cookies und werden ungültig, wenn sich das Passwort ändert.
+- Konten liegen in der PostgreSQL-Datenbank, Passwörter nur als scrypt-Hash. Sitzungen sind signierte Cookies und werden ungültig, wenn sich das Passwort ändert.
 - Auf der Kommandozeile: `akari user list|add NAME [--admin] [--ablage PFAD]|passwd NAME|del NAME`. Das Passwort wird verdeckt abgefragt.
 - ⚠️ Alle Konten füllen über den Claude-Zugang dieses Rechners aus (Abo bzw. API-Konto des Admins).
 
@@ -47,11 +47,39 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 3. Akari legt die Einträge blau über das Original.
 4. Bis zu 2 Prüfrunden mit den gerenderten Seiten.
 
-## Einrichtung
+## Datenbank
+
+Akari nutzt **eine PostgreSQL-Datenbank** für alles Verwaltende: Konten, Ablagen und ihre Einstellungen, Status und Art jeder Datei, Themen (Lehrjahr), wartende Uploads im Drop-Fenster und globale Einstellungen. Die Dateien selbst bleiben im Dateisystem.
+
+- Verbindung über `AKARI_DATABASE_URL`, z. B. `postgresql://akari:PASSWORT@localhost:5432/akari`. Ohne sie startet Akari nicht.
+- Tabellen legt Akari beim Start selbst an.
+- Alte JSON-Dateien (`users.json`, `settings.json`, `.akari/state.json`, `.akari/ablage.json`, Drop-Fenster) werden beim ersten Start übernommen und in `*.importiert` umbenannt.
+- `akari db` zeigt Verbindung und Zeilenzahl.
+- Sicherung: `docker compose exec db pg_dump -U akari akari > akari.sql`
+
+## Hosten mit Docker
+
+```bash
+git clone https://github.com/lukaslenhard/Akari.git && cd Akari
+cp .env.example .env          # POSTGRES_PASSWORD setzen, AKARI_ABLAGE auf den Ordner zeigen lassen, Claude-Zugang eintragen
+docker compose up -d --build
+# → http://SERVER:8765/setup  (erstes Konto = Admin)
+```
+
+- Zwei Container: `db` (PostgreSQL 17, Daten im Volume `db-data`) und `akari` (App + Ordner-Überwachung, LibreOffice für Office-Dateien).
+- `AKARI_ABLAGE` wird zur Ablage des ersten Kontos; weitere Konten landen im Volume `akari-data`.
+- Ausfüllen im Container: `CLAUDE_CODE_OAUTH_TOKEN` (Abo, Token von `claude setup-token`) und/oder `ANTHROPIC_API_KEY` (API).
+- Ohne Claude Code baut das Image schneller und kleiner: `AKARI_WITH_CLAUDE_CODE=0` in `.env`.
+- Über das Internet nur hinter HTTPS (Caddy, Traefik, Tailscale …) und dann `AKARI_COOKIE_SECURE=true`.
+- Status: `docker compose ps` (Healthcheck über `/healthz`, prüft auch die Datenbank), Logs: `docker compose logs -f akari`.
+
+## Einrichtung ohne Docker (systemd)
 
 ```bash
 cd ~/Projekte/akari
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev,postgres]'
+cp .env.example .env && $EDITOR .env && docker compose up -d db       # nur die Datenbank
+echo "AKARI_DATABASE_URL=postgresql://akari:PASSWORT@127.0.0.1:5432/akari" >> ~/.config/akari.env
 cp contrib/akari.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now akari
 xdg-open http://localhost:8765/setup
 ```
@@ -61,7 +89,7 @@ xdg-open http://localhost:8765/setup
 ```
 akari app | serve [--host H] [--watch] | watch
 akari fill DATEI… [--force]          akari scan [--all] [--dry]        akari status [-v]
-akari backend [auto|abo|api]         akari user …
+akari backend [auto|abo|api]         akari user …                      akari db
 akari ordnen [FACH…] [--apply] [--undo [letzte|alle]]   ganzes Fach von Claude neu in Themen ordnen lassen
 akari umstellen [--apply]            alte Ablage (Lehrjahr-/Kategorie-Ordner) auf dieses Schema bringen
 ```
@@ -70,12 +98,15 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos), `--backend …`.
 
 ## Umgebungsvariablen
 
-`AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (Konten, Standard `~/.local/share/akari`), `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
+`AKARI_DATABASE_URL` (Pflicht, PostgreSQL), `AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (weitere Ablagen und Sitzungsschlüssel, Standard `~/.local/share/akari`), `AKARI_COOKIE_SECURE`, `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
 
 ## Tests
 
+Die Tests brauchen eine eigene PostgreSQL-Datenbank mit „test“ im Namen. Sie wird vor jedem Test geleert; ohne sie werden die Tests übersprungen.
+
 ```bash
-.venv/bin/python -m pytest -q
+docker compose up -d db && docker compose exec db createdb -U akari akari_test
+AKARI_TEST_DATABASE_URL=postgresql://akari:PASSWORT@127.0.0.1:5432/akari_test .venv/bin/python -m pytest -q
 ```
 
 Die Tests kosten nichts: Fake-Clients ersetzen die Claude API und Claude Code, und echte Konten, Einstellungen und Paletten werden nie berührt.

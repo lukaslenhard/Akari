@@ -126,6 +126,14 @@ def cmd_user(a):
         sys.exit(str(e))
 
 
+def cmd_db(a):
+    from . import db
+    st = db.status()
+    print(f"Datenbank: {st['url']}  (Schema v{st['schema']})")
+    for k, v in st["zeilen"].items():
+        print(f"  {k:<10} {v:>6} Zeilen")
+
+
 def cmd_init(a):
     state = L.State()
     n = L.baseline(state)
@@ -251,6 +259,7 @@ def main(argv=None):
     p.add_argument("--undo", nargs="?", const="letzte", choices=["letzte", "alle"], help="letztes (oder alle) Neuordnen rückgängig")
     p.set_defaults(fn=cmd_ordnen)
     p = sub.add_parser("init", help="vorhandene Dateien als Bestand merken"); p.set_defaults(fn=cmd_init)
+    p = sub.add_parser("db", help="Datenbank-Verbindung und Inhalt prüfen (PostgreSQL)"); p.set_defaults(fn=cmd_db)
     p = sub.add_parser("umstellen", help="alte Ablage (Lehrjahr-/Kategorie-Ordner) auf das Akari-Schema umstellen")
     p.add_argument("--apply", action="store_true"); p.set_defaults(fn=cmd_umstellen)
     p = sub.add_parser("user", help="Konten verwalten: list | add NAME | passwd NAME | del NAME")
@@ -269,9 +278,13 @@ def main(argv=None):
         C.ROOT = u.root
     if a.backend:
         C.BACKEND = a.backend
-    if a.fn not in (cmd_user, cmd_app, cmd_serve) and not C.ROOT.is_dir():
+    if a.fn not in (cmd_user, cmd_app, cmd_serve, cmd_db) and not C.ROOT.is_dir():
         sys.exit(f"Berufsschulordner {C.ROOT} nicht gefunden")
-    a.fn(a)
+    from .db import DatabaseNotConfigured
+    try:
+        a.fn(a)
+    except DatabaseNotConfigured as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Konten: jede Person (Schülerin/Schüler) meldet sich an und hat ihre eigene Ablage.
 
-Gespeichert in <AKARI_DATA>/users.json (Passwörter nur als scrypt-Hash) und ein zufälliger
-Sitzungsschlüssel in <AKARI_DATA>/secret.key. Sitzungen sind signierte Cookies; ändert sich das
+Gespeichert in der Datenbank (Tabelle users, Passwörter nur als scrypt-Hash); ein zufälliger
+Sitzungsschlüssel liegt in <AKARI_DATA>/secret.key. Sitzungen sind signierte Cookies; ändert sich das
 Passwort, werden alte Sitzungen ungültig.
 """
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
 import os
 import re
 import secrets
@@ -33,22 +32,12 @@ class User:
     anzeigename: str
 
 
-def _file() -> Path:
-    return C.DATA / "users.json"
-
-
-def _load() -> dict:
-    f = _file()
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"users": {}}
-
-
-def _save(data: dict):
-    C.DATA.mkdir(parents=True, exist_ok=True)
-    os.chmod(C.DATA, 0o700)
-    tmp = _file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(_file())
+def _row(name: str) -> dict | None:
+    from sqlalchemy import select
+    from . import db
+    with db.engine().connect() as c:
+        r = c.execute(select(db.users).where(db.users.c.name == name)).mappings().first()
+    return dict(r) if r else None
 
 
 def _secret() -> bytes:
@@ -65,8 +54,8 @@ def _hash(pw: str, salt: bytes) -> str:
     return hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
 
 
-def _to_user(name: str, u: dict) -> User:
-    return User(name=name, root=Path(u["root"]), admin=bool(u.get("admin")), anzeigename=u.get("anzeigename") or name)
+def _to_user(u: dict) -> User:
+    return User(name=u["name"], root=Path(u["root"]), admin=bool(u["admin"]), anzeigename=u["anzeigename"] or u["name"])
 
 
 def default_root(name: str) -> Path:
@@ -86,66 +75,71 @@ def check_pw(pw: str):
 
 
 def all_users() -> list[User]:
-    return [_to_user(n, u) for n, u in sorted(_load()["users"].items())]
+    from sqlalchemy import select
+    from . import db
+    with db.engine().connect() as c:
+        return [_to_user(dict(r)) for r in c.execute(select(db.users).order_by(db.users.c.name)).mappings()]
 
 
 def get(name: str) -> User | None:
-    u = _load()["users"].get(name)
-    return _to_user(name, u) if u else None
+    u = _row(name)
+    return _to_user(u) if u else None
 
 
 def exists_any() -> bool:
-    return bool(_load()["users"])
+    from sqlalchemy import select
+    from . import db
+    with db.engine().connect() as c:
+        return c.execute(select(db.users.c.name).limit(1)).first() is not None
 
 
 def create(name: str, pw: str, admin: bool = False, root: Path | None = None, anzeigename: str = "") -> User:
+    from sqlalchemy import select
+    from . import db
     name = check_name(name)
     check_pw(pw)
-    with _lock:
-        data = _load()
-        if name in data["users"]:
+    root = Path(root).expanduser().resolve() if root else default_root(name)
+    salt = secrets.token_bytes(16)
+    with _lock, db.engine().begin() as c:
+        if c.execute(select(db.users.c.name).where(db.users.c.name == name)).first():
             raise ValueError(f"„{name}“ gibt es schon")
-        root = Path(root).expanduser().resolve() if root else default_root(name)
-        if any(Path(u["root"]) == root for u in data["users"].values()):
+        if c.execute(select(db.users.c.name).where(db.users.c.root == str(root))).first():
             raise ValueError("Diese Ablage gehört schon einem anderen Konto")
-        root.mkdir(parents=True, exist_ok=True)
-        salt = secrets.token_bytes(16)
-        data["users"][name] = {"pw": _hash(pw, salt), "salt": salt.hex(), "root": str(root), "admin": admin,
-                               "anzeigename": anzeigename.strip() or name, "erstellt": time.strftime("%Y-%m-%d %H:%M")}
-        _save(data)
+        c.execute(db.users.insert().values(name=name, pw=_hash(pw, salt), salt=salt.hex(), root=str(root), admin=admin,
+                                           anzeigename=anzeigename.strip() or name, erstellt=time.strftime("%Y-%m-%d %H:%M")))
+    root.mkdir(parents=True, exist_ok=True)
     return get(name)
 
 
 def delete(name: str):
     """Konto löschen – die Dateien der Ablage bleiben liegen."""
-    with _lock:
-        data = _load()
-        if name not in data["users"]:
+    from sqlalchemy import func, select
+    from . import db
+    with _lock, db.engine().begin() as c:
+        u = c.execute(select(db.users).where(db.users.c.name == name)).mappings().first()
+        if not u:
             raise ValueError("unbekanntes Konto")
-        if data["users"][name].get("admin") and sum(1 for u in data["users"].values() if u.get("admin")) == 1:
+        admins = c.execute(select(func.count()).select_from(db.users).where(db.users.c.admin.is_(True))).scalar()
+        if u["admin"] and admins == 1:
             raise ValueError("Das letzte Admin-Konto kann nicht gelöscht werden")
-        del data["users"][name]
-        _save(data)
+        c.execute(db.users.delete().where(db.users.c.name == name))
 
 
 def set_password(name: str, pw: str):
+    from . import db
     check_pw(pw)
-    with _lock:
-        data = _load()
-        u = data["users"][name]
-        salt = secrets.token_bytes(16)
-        u["pw"], u["salt"] = _hash(pw, salt), salt.hex()
-        _save(data)
+    salt = secrets.token_bytes(16)
+    with _lock, db.engine().begin() as c:
+        c.execute(db.users.update().where(db.users.c.name == name).values(pw=_hash(pw, salt), salt=salt.hex()))
 
 
 def verify(name: str, pw: str) -> User | None:
-    name = name.strip().lower()
-    u = _load()["users"].get(name)
+    u = _row(name.strip().lower())
     if not u:
         _hash(pw, b"0" * 16)  # gleiche Rechenzeit, egal ob es das Konto gibt
         return None
     if hmac.compare_digest(_hash(pw, bytes.fromhex(u["salt"])), u["pw"]):
-        return _to_user(name, u)
+        return _to_user(u)
     return None
 
 
@@ -158,7 +152,7 @@ def _sig(name: str, exp: int, pwhash: str) -> str:
 
 def make_session(user: User) -> str:
     exp = int(time.time()) + C.SESSION_DAYS * 86400
-    pwhash = _load()["users"][user.name]["pw"]
+    pwhash = _row(user.name)["pw"]
     return f"{user.name}.{exp}.{_sig(user.name, exp, pwhash)}"
 
 
@@ -172,7 +166,7 @@ def check_session(token: str | None) -> User | None:
         return None
     if exp < time.time():
         return None
-    u = _load()["users"].get(name)
+    u = _row(name)
     if not u or not hmac.compare_digest(sig, _sig(name, exp, u["pw"])):
         return None
-    return _to_user(name, u)
+    return _to_user(u)

@@ -4,7 +4,7 @@
   <Fach>/Originale/NN_Thema/NN_Titel.ext            ← leere Originale ausgefüllter Blätter
   Eingang/                                          ← neue Dateien, werden automatisch einsortiert
 
-Die Art (Arbeitsblatt, Skript, Material) steht nicht im Ordner, sondern im Status (.akari/state.json).
+Die Art (Arbeitsblatt, Skript, Material) steht nicht im Ordner, sondern im Status (Datenbank, Tabelle dateien).
 """
 from __future__ import annotations
 

@@ -1,7 +1,6 @@
 """Welches Backend füllt aus? auto | abo (Claude Code, Abo) | api (Claude API, extra abgerechnet)."""
 from __future__ import annotations
 
-import json
 import os
 import shutil
 from pathlib import Path
@@ -11,27 +10,17 @@ from . import config as C
 CHOICES = ("auto", "abo", "api")
 
 
-def _file() -> Path:
-    return C.DATA / "settings.json"   # gilt für alle Konten (ein Rechner, ein Claude-Zugang)
-
-
-def load() -> dict:
-    f = _file()
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
-
-
 def get_backend() -> str:
-    """Reihenfolge: --backend / AKARI_BACKEND, dann Einstellung, dann 'auto'."""
-    return C.BACKEND or load().get("backend") or "auto"
+    """Reihenfolge: --backend / AKARI_BACKEND, dann Einstellung (Datenbank), dann 'auto'."""
+    from . import db
+    return C.BACKEND or db.get_setting("backend") or "auto"
 
 
 def set_backend(value: str):
+    from . import db
     if value not in CHOICES:
         raise ValueError(f"unbekannt: {value} (erlaubt: {', '.join(CHOICES)})")
-    data = load() | {"backend": value}
-    f = _file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    db.set_setting("backend", value)
 
 
 def abo_available() -> bool:

@@ -144,7 +144,7 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
             "pruefrunden": result.rounds, "renderer": result.problems,
             "items": [i.model_dump() for i in result.items], "appendix": [a.model_dump() for a in result.appendix],
         }, ensure_ascii=False, indent=1), encoding="utf-8")
-        state.data["files"].pop(r, None)
+        state.pop(r)
         state.set(L.rel(dst), "ausgefuellt", result.notes, kosten=cost_s, original=L.rel(moved or p), art="arbeitsblatt")
         if on_move:
             on_move(dst)
@@ -240,7 +240,6 @@ class Worker(threading.Thread):
 
 def reset_stuck(state: L.State):
     """Nach einem Absturz hängengebliebene Einträge wieder freigeben."""
-    for r, v in list(state.data["files"].items()):
+    for r, v in state.files().items():
         if v.get("status") in ("warteschlange", "in_arbeit"):
-            state.data["files"].pop(r)
-    state.save()
+            state.pop(r)

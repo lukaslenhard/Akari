@@ -1,0 +1,47 @@
+# Akari + PostgreSQL.   Start:  cp .env.example .env  (Passwort eintragen)  &&  docker compose up -d --build
+# Nur die Datenbank (z. B. für den systemd-Dienst oder die Tests):  docker compose up -d db
+name: akari
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: akari
+      POSTGRES_USER: akari
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in .env setzen}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"   # nur lokal erreichbar (für Akari außerhalb von Docker und für Tests)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U akari -d akari"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  akari:
+    build:
+      context: .
+      args:
+        CLAUDE_CODE: ${AKARI_WITH_CLAUDE_CODE:-1}
+    image: akari:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      AKARI_DATABASE_URL: postgresql+psycopg://akari:${POSTGRES_PASSWORD}@db:5432/akari
+      PUID: ${PUID:-1000}      # Besitzer der Dateien in der Ablage (auf dem Server: id -u)
+      PGID: ${PGID:-1000}      #                                       (id -g)
+    ports:
+      - "${AKARI_PORT:-8765}:8765"
+    volumes:
+      - akari-data:/data                                  # Ablagen der weiteren Konten, Sitzungsschlüssel
+      - ${AKARI_ABLAGE:-./ablage}:/data/ablage            # Ablage des ersten Kontos (z. B. ~/Dokumente/Berufsschule)
+      - ${HOTARU_CACHE:-./hotaru}:/home/akari/.cache/hotaru:ro   # optional: Hotaru-Farben live übernehmen
+
+volumes:
+  db-data:
+  akari-data:

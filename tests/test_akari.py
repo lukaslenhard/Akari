@@ -306,8 +306,11 @@ def test_users_and_sessions(tmp_path):
     assert users.check_session(tok[:-2] + "xx") is None
     users.set_password("max.muster", "neuesPasswort")
     assert users.check_session(tok) is None                       # alte Sitzungen ungültig
-    assert "geheim123" not in (C.DATA / "users.json").read_text()
-    assert oct((C.DATA / "users.json").stat().st_mode)[-3:] == "600"
+    from sqlalchemy import select
+    from akari import db
+    with db.engine().connect() as con:
+        stored = con.execute(select(db.users.c.pw, db.users.c.salt)).all()
+    assert stored and all("geheim123" not in pw and "neuesPasswort" not in pw for pw, _ in stored)
 
 
 # ------------------------------------------------------------------ Web
@@ -507,8 +510,37 @@ def test_settings(root, monkeypatch):
     from akari import settings
     assert settings.get_backend() == "auto"
     settings.set_backend("api")
-    assert settings.backend_order() == ["api"] and (C.DATA / "settings.json").exists()
+    assert settings.backend_order() == ["api"]
+    from akari import db
+    assert db.get_setting("backend") == "api"
     with pytest.raises(ValueError):
         settings.set_backend("quatsch")
     monkeypatch.setattr(C, "BACKEND", "abo")
     assert settings.get_backend() == "abo"
+
+
+def test_db_import_alter_json(tmp_path, monkeypatch):
+    """Vorhandene JSON-Daten (vor der Datenbank) werden beim ersten Start übernommen und umbenannt."""
+    from akari import db, users
+    r = tmp_path / "alt"; (r / ".akari").mkdir(parents=True)
+    C.DATA.mkdir(parents=True, exist_ok=True)
+    (C.DATA / "users.json").write_text(json.dumps({"users": {"anna": {
+        "pw": "aa", "salt": "bb", "root": str(r), "admin": True, "anzeigename": "Anna", "erstellt": "2026-01-01 10:00"}}}))
+    (C.DATA / "settings.json").write_text(json.dumps({"backend": "abo"}))
+    (r / ".akari/state.json").write_text(json.dumps({
+        "files": {"ITS/01_OSI/01_A.pdf": {"status": "fertig", "note": "n", "art": "arbeitsblatt", "kosten": "0,10 €", "x": 1}},
+        "themen": {"ITS/01_OSI": {"lehrjahr": 2}}}))
+    (r / ".akari/ablage.json").write_text(json.dumps({"ausgenommen": ["Riedenburg"]}))
+    db.dispose_all()
+    db.metadata.drop_all(db.create_engine(db.url()))
+    assert users.get("anna").admin and db.get_setting("backend") == "abo"
+    with L.use_root(r):
+        L.State.reset()
+        st = L.State()
+        assert st.initialized
+        assert st.get("ITS/01_OSI/01_A.pdf") == {"status": "fertig", "note": "n", "art": "arbeitsblatt", "kosten": "0,10 €", "x": 1}
+        assert st.thema("ITS/01_OSI") == {"lehrjahr": 2} and L.ausgenommen() == {"Riedenburg"}
+        st.rename("ITS/01_OSI", "ITS/02_OSI")
+        assert st.get("ITS/02_OSI/01_A.pdf")["status"] == "fertig" and st.thema("ITS/02_OSI") == {"lehrjahr": 2}
+    assert not (C.DATA / "users.json").exists() and (C.DATA / "users.json.importiert").exists()
+    assert (r / ".akari/state.json.importiert").exists()

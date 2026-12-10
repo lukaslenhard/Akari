@@ -1,8 +1,7 @@
-"""Drop-Fenster: hochgeladene Dateien warten in .akari/neu/<id>/, bis die Person den Vorschlag
+"""Drop-Fenster: hochgeladene Dateien warten in .akari/neu/<id>/ (Angaben in der Tabelle eingang), bis die Person den Vorschlag
 (Fach, Thema, Art, Titel) bestätigt oder geändert hat – dann ablegen und ggf. ausfüllen."""
 from __future__ import annotations
 
-import json
 import secrets
 import shutil
 import threading
@@ -24,23 +23,37 @@ def _dir() -> Path:
     return L.state_dir() / "neu"
 
 
-def _meta(item_dir: Path) -> dict:
-    return json.loads((item_dir / "meta.json").read_text(encoding="utf-8"))
+_COLS = ("id", "name", "datei", "ordner", "status", "vorschlag", "fehler", "erstellt", "viewable", "fillable")
 
 
-def _write(item_dir: Path, meta: dict):
-    with _lock:
-        tmp = item_dir / "meta.tmp"
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(item_dir / "meta.json")
+def _meta(item_id: str) -> dict | None:
+    from sqlalchemy import select
+    from . import db
+    t = db.eingang
+    with db.engine().connect() as c:
+        r = c.execute(select(t).where(t.c.id == item_id, t.c.ablage_id == L.ablage())).mappings().first()
+    return {k: r[k] for k in _COLS} if r else None
+
+
+def _write(meta: dict, ablage_id: int | None = None):
+    from . import db
+    with _lock, db.engine().begin() as c:
+        db.upsert(c, db.eingang, {**{k: meta.get(k) for k in _COLS}, "ablage_id": ablage_id or L.ablage()}, ["id"])
+
+
+def _delete(item_id: str):
+    from . import db
+    with db.engine().begin() as c:
+        c.execute(db.eingang.delete().where(db.eingang.c.id == item_id, db.eingang.c.ablage_id == L.ablage()))
 
 
 def path_of(item_id: str) -> Path:
-    d = _dir() / item_id
-    if not (len(item_id) == 12 and item_id.isalnum()) or not (d / "meta.json").exists():
+    if not (len(item_id) == 12 and item_id.isalnum()):
         raise KeyError(item_id)
-    m = _meta(d)
-    return d / "inhalt" / m["datei"]
+    m = _meta(item_id)
+    if not m:
+        raise KeyError(item_id)
+    return _dir() / item_id / "inhalt" / m["datei"]
 
 
 def _new_item(name: str) -> Path:
@@ -52,10 +65,10 @@ def _new_item(name: str) -> Path:
 
 def _register(d: Path, path: Path, vorschlag_fn) -> dict:
     meta = {"id": d.name, "name": path.name, "datei": path.name, "ordner": path.is_dir(),
-            "status": "analysiert", "vorschlag": None, "fehler": None, "erstellt": time.strftime("%H:%M:%S"),
+            "status": "analysiert", "vorschlag": None, "fehler": None, "erstellt": time.strftime("%Y-%m-%d %H:%M:%S"),
             "viewable": path.is_file() and path.suffix.lower() in L.VIEWABLE,
             "fillable": path.is_file() and path.suffix.lower() in C.FILLABLE | C.CONVERTIBLE}
-    _write(d, meta)
+    _write(meta)
     vorschlag_fn(d)
     return meta
 
@@ -79,7 +92,7 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     root = L.root()
 
     def start(item_dir: Path):
-        _pool.submit(_suggest, root, item_dir, fach, vorschlag_client)
+        _pool.submit(_suggest, root, item_dir.name, fach, vorschlag_client)
 
     if dest.suffix.lower() not in C.ARCHIVES:
         return [_register(d, dest, start)]
@@ -97,10 +110,12 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     return items
 
 
-def _suggest(root: Path, d: Path, fach: str | None, client):
+def _suggest(root: Path, item_id: str, fach: str | None, client):
     with L.use_root(root):
-        meta = _meta(d)
-        p = d / "inhalt" / meta["datei"]
+        meta = _meta(item_id)
+        if not meta:
+            return
+        p = _dir() / item_id / "inhalt" / meta["datei"]
         try:
             v = vorschlagen(p, log=lambda m: None, fach_fest=fach or None, name=meta["name"], client=client)
             meta.update(status="bereit", vorschlag=v)
@@ -108,23 +123,28 @@ def _suggest(root: Path, d: Path, fach: str | None, client):
             meta.update(status="fehler", fehler=str(e),
                         vorschlag={"fach": fach or "", "thema": "", "thema_neu": True, "art": "arbeitsblatt",
                                    "titel": Path(meta["name"]).stem.replace("_", " "), "begruendung": ""})
-        if (d / "meta.json").exists():
-            _write(d, meta)
+        if _meta(item_id):  # nicht inzwischen verworfen/abgelegt
+            _write(meta)
 
 
 def listing() -> list[dict]:
-    if not _dir().is_dir():
-        return []
+    from sqlalchemy import select
+    from . import db
+    t = db.eingang
+    with db.engine().connect() as c:
+        rows = [{k: r[k] for k in _COLS} for r in
+                c.execute(select(t).where(t.c.ablage_id == L.ablage()).order_by(t.c.erstellt, t.c.id)).mappings()]
     out = []
-    for d in sorted(_dir().iterdir(), key=lambda x: x.stat().st_mtime):
-        if (d / "meta.json").exists():
-            m = _meta(d)
-            if m.get("vorschlag"):
-                try:
-                    m["ziel"] = vorschau(d.name, m["vorschlag"])
-                except Exception:
-                    m["ziel"] = None
-            out.append(m)
+    for m in rows:
+        if not (_dir() / m["id"] / "inhalt" / m["datei"]).exists():  # Datei weg → Eintrag aufräumen
+            _delete(m["id"])
+            continue
+        if m.get("vorschlag"):
+            try:
+                m["ziel"] = vorschau(m["id"], m["vorschlag"])
+            except Exception:
+                m["ziel"] = None
+        out.append(m)
     return out
 
 
@@ -139,7 +159,8 @@ def vorschau(item_id: str, wahl: dict) -> dict:
 
 def discard(item_id: str):
     path_of(item_id)
-    shutil.rmtree(_dir() / item_id)
+    _delete(item_id)
+    shutil.rmtree(_dir() / item_id, ignore_errors=True)
 
 
 def commit(item_id: str, wahl: dict, ausfuellen: bool, worker) -> dict:
@@ -149,6 +170,7 @@ def commit(item_id: str, wahl: dict, ausfuellen: bool, worker) -> dict:
         if not str(wahl.get(k, "")).strip():
             raise ValueError(f"{k.capitalize()} fehlt")
     new = ablegen(p, wahl, log=lambda m: None)
+    _delete(item_id)
     shutil.rmtree(_dir() / item_id, ignore_errors=True)
     state = L.State()
     out = {"rel": L.rel(new)}

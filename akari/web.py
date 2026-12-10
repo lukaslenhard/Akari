@@ -21,7 +21,7 @@ from .watch import Watcher
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "akari_session"
-PUBLIC = {"/login", "/setup", "/theme.css", "/logo.svg", "/favicon.ico"}
+PUBLIC = {"/login", "/setup", "/theme.css", "/logo.svg", "/favicon.ico", "/healthz"}
 
 # Hotaru-Palette (Stand bei der Einrichtung) – falls ~/.cache/hotaru/palette.json fehlt
 DEFAULT_PALETTE = {"base": "0b0e13", "mantle": "191c20", "surface": "272a2f", "overlay": "32353a", "text": "e1e2e8",
@@ -103,6 +103,9 @@ def create_app(watch: bool = False) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from . import db
+        db.engine()  # Verbindung + Tabellen prüfen, bevor Anfragen kommen
+        print(f"Datenbank: {db.safe_url()}", flush=True)
         worker.start()
         for u in users.all_users():
             prepare(u.root)
@@ -140,7 +143,7 @@ def create_app(watch: bool = False) -> FastAPI:
 
     def _login_response(u: users.User) -> Response:
         resp = RedirectResponse("/", status_code=303)
-        resp.set_cookie(COOKIE, users.make_session(u), httponly=True, samesite="lax", max_age=C.SESSION_DAYS * 86400)
+        resp.set_cookie(COOKIE, users.make_session(u), httponly=True, secure=C.COOKIE_SECURE, samesite="lax", max_age=C.SESSION_DAYS * 86400)
         return resp
 
     @app.get("/login", response_class=HTMLResponse)
@@ -166,6 +169,13 @@ def create_app(watch: bool = False) -> FastAPI:
     def setup(name: str = Form(...), passwort: str = Form(...), anzeigename: str = Form("")):
         if users.exists_any():
             raise HTTPException(409, "schon eingerichtet")
+        try:  # Ablage muss beschreibbar sein, sonst kein halb angelegtes Konto
+            C.ROOT.mkdir(parents=True, exist_ok=True)
+            probe = C.ROOT / ".akari-schreibtest"
+            probe.touch(); probe.unlink()
+        except OSError as e:
+            return HTMLResponse(f"<p>Die Ablage {C.ROOT} ist nicht beschreibbar ({e.strerror}). "
+                                "Bei Docker: PUID/PGID in .env auf den Besitzer des Ordners setzen.</p>", status_code=500)
         try:  # das erste Konto bekommt die vorhandene Ablage (AKARI_ROOT) und ist Admin
             u = users.create(name, passwort, admin=True, root=C.ROOT, anzeigename=anzeigename)
         except ValueError as e:
@@ -199,6 +209,17 @@ def create_app(watch: bool = False) -> FastAPI:
         p = palette()
         svg = re.sub(r"\{\{(\w+)\}\}", lambda m: _hex(p.get(m.group(1), "888888")).lstrip("#"), svg)
         return Response(svg, media_type="image/svg+xml", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/healthz")
+    def healthz():
+        from sqlalchemy import text
+        from . import db
+        try:
+            with db.engine().connect() as c:
+                c.execute(text("select 1"))
+        except Exception as e:
+            return JSONResponse({"ok": False, "db": str(e)[:200]}, status_code=503)
+        return {"ok": True}
 
     @app.get("/favicon.ico")
     def favicon():
@@ -425,7 +446,7 @@ def create_app(watch: bool = False) -> FastAPI:
             raise HTTPException(400, str(e))
         resp = JSONResponse({"ok": True})
         if target == u.name:  # eigene Sitzung mit neuem Passwort weiterführen
-            resp.set_cookie(COOKIE, users.make_session(users.get(u.name)), httponly=True, samesite="lax",
+            resp.set_cookie(COOKIE, users.make_session(users.get(u.name)), httponly=True, secure=C.COOKIE_SECURE, samesite="lax",
                             max_age=C.SESSION_DAYS * 86400)
         return resp
 

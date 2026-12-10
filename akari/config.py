@@ -14,6 +14,8 @@ VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "2"))
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))
+DATABASE_URL = os.environ.get("AKARI_DATABASE_URL", "")  # leer = SQLite in AKARI_DATA/akari.db; z. B. postgresql+psycopg://user:pw@db/akari
+COOKIE_SECURE = os.environ.get("AKARI_COOKIE_SECURE", "") in ("1", "true", "yes")  # hinter HTTPS-Proxy einschalten
 
 STATE_DIRNAME = ".akari"
 ORIGINALE = "Originale"
