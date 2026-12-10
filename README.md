@@ -1,96 +1,112 @@
-# Schulablage
+# Akari 灯
 
-Verwaltet die Berufsschuldateien (`~/Dokumente/Berufsschule`) und füllt **neu hinzugefügte Arbeitsblätter automatisch mit Claude aus**. Es gibt die gleiche Logik in zwei Formen:
+Schulablage für Berufsschüler aus dem Hotaru-Universum: Akari (灯, „Licht“) ordnet Unterrichtsdateien nach **Fach und Thema** und füllt **Arbeitsblätter automatisch mit Claude aus** (Antworten in Blau, Lösungen ein- und ausblendbar). Mehrere Schüler melden sich an; jede Person hat ihre eigene Ablage.
 
-| | Web-App | Lokaler Client |
+## Ablage
+
+```
+<Fach>/NN_Thema/NN_Titel_ausgefuellt.pdf     ← ausgefülltes Arbeitsblatt
+<Fach>/NN_Thema/NN_Titel.pdf                 ← Skript, Material, offenes Blatt …
+<Fach>/Originale/NN_Thema/NN_Titel.pdf       ← leeres Original eines ausgefüllten Blatts
+Eingang/                                     ← einfach Dateien hineinlegen – werden automatisch einsortiert
+```
+
+- Ein Fach ist nur nach **Themen** (Unterrichtseinheiten) unterteilt. Die **Art** jeder Datei (Arbeitsblatt, Skript, Material) und das **Lehrjahr** eines Themas stehen in der Datenbank und erscheinen in der Oberfläche als Markierung.
+- Namen sind einheitlich: `NN_` fortlaufend, Wörter mit `_`, ohne Sonderzeichen, Lehrerkürzel oder Versionen.
+- Ordner, die kein Fach sind (z. B. `Riedenburg`), stehen in den Einstellungen der Ablage (Datenbank) unter `ausgenommen` und werden nie angefasst.
+
+## Oberfläche
+
+- **＋ Dateien / Drag & Drop**: Dateien ins Fenster ziehen. Claude schlägt **Fach, Thema, Art und Titel** vor, und Akari zeigt, wo die Datei landet (`ITS › 06 IPv4 und Subnetting › 05_Subnetting_Übung.pdf`). Alles lässt sich ändern, auch ein neues Fach oder Thema mit Lehrjahr. Danach **Einordnen** oder **Ausfüllen** (einordnen und Lösungen eintragen lassen). ZIPs werden entpackt und einzeln angeboten.
+- **Fach → Themen**: jede Datei mit Art und Status, **Ausfüllen** für offene Arbeitsblätter und **✎** zum Ändern von Fach, Thema, Art oder Titel (Originale wandern mit).
+- **Viewer**: Seiten direkt im Browser, auch Word und LibreOffice. Bei ausgefüllten Blättern blendet der Schalter **Lösungen** die Antworten aus und zeigt das leere Original.
+- **Konten** (Menü oben rechts): Admins legen Schüler an und setzen Passwörter. Alle können ihr Passwort ändern.
+- **Design**: Farben und Logo kommen live aus Hotaru (`~/.cache/hotaru/palette.json`, `~/.config/hotaru/templates/logo.svg`). Ändert `hotaru-theme` die Palette, zieht Akari innerhalb von 30 s nach.
+
+## Konten
+
+- Das **erste Konto** legt man unter http://localhost:8765/setup an. Es wird Admin und bekommt die vorhandene Ablage (`AKARI_ROOT`, Standard `~/Dokumente/Berufsschule`).
+- Weitere Konten bekommen eine eigene leere Ablage unter `~/.local/share/akari/ablagen/<name>`.
+- Konten liegen in der PostgreSQL-Datenbank, Passwörter nur als scrypt-Hash. Sitzungen sind signierte Cookies und werden ungültig, wenn sich das Passwort ändert.
+- Auf der Kommandozeile: `akari user list|add NAME [--admin] [--ablage PFAD]|passwd NAME|del NAME`. Das Passwort wird verdeckt abgefragt.
+- ⚠️ Alle Konten füllen über den Claude-Zugang dieses Rechners aus (Abo bzw. API-Konto des Admins).
+
+## Ausfüllen: Abo oder API
+
+| Backend | Wie | Kosten |
 |---|---|---|
-| Start | `schulablage serve` | `schulablage app` (Oberfläche + Überwachung) · `schulablage watch` (ohne Oberfläche) · `fill` / `scan` / `status` |
-| Neue Dateien | Upload im Browser (Drag & Drop, auch ZIP/Word) | einfach in den Berufsschulordner kopieren – wird erkannt |
-| Gedacht für | Zugriff aus dem Netz (z. B. Handy, Server/NAS), mit Zugangsschlüssel | den eigenen Rechner |
+| **abo** | Claude Code headless (`claude -p`) | keine Extrakosten, zählt gegen die Abo-Grenzen |
+| **api** | Anthropic SDK (`ant auth login` oder API-Key) | nach Verbrauch, grob 0,20–0,50 $ pro Blatt |
+| **auto** (Standard) | erst Abo, bei Problemen die API | – |
 
-## Ablage-Konvention
+Umschalten (nur Admins) oben in der Oberfläche oder mit `akari backend abo|api|auto`. Gilt für alle Konten.
 
-```
-<n>. Lehrjahr/<Fach>/<Thema>/Blatt_ausgefuellt.pdf      ← ausgefüllt (Antworten in Blau)
-<n>. Lehrjahr/<Fach>/Originale/<Thema>/Blatt.pdf        ← leeres Original, unverändert
-```
+Ablauf pro Blatt (`akari/claude_fill.py`):
+1. Seitenbilder mit Raster und exakte Layoutliste gehen an Claude.
+2. Claude liefert Einträge per Structured Output.
+3. Akari legt die Einträge blau über das Original.
+4. Bis zu 2 Prüfrunden mit den gerenderten Seiten.
 
-* Word/LibreOffice-Dateien werden mit LibreOffice in PDF umgewandelt, ausgefüllt wird das PDF.
-* ZIPs werden sicher in einen gleichnamigen Ordner entpackt (die ZIP bleibt liegen), der Inhalt wird ausgefüllt.
-* Infomaterial (Folien, Musterlösungen, Belegsätze …) erkennt Claude und lässt es als „kein Arbeitsblatt“ liegen.
-* Beim **ersten Start** werden alle schon vorhandenen Dateien als *Bestand* gemerkt und nicht automatisch angefasst. Einzelne kann man in der Oberfläche oder mit `schulablage fill` trotzdem ausfüllen lassen; `schulablage scan --all` nimmt sich den ganzen Bestand vor.
-* „Neu ausfüllen“ sichert die vorherige Version in `.schulablage/backup/`.
+## Datenbank
 
-## Wie Claude ausfüllt
+Akari nutzt **eine PostgreSQL-Datenbank** für alles Verwaltende: Konten, Ablagen und ihre Einstellungen, Status und Art jeder Datei, Themen (Lehrjahr), wartende Uploads im Drop-Fenster und globale Einstellungen. Die Dateien selbst bleiben im Dateisystem.
 
-Für jede Datei steuert der Code drei Schritte (`schulablage/claude_fill.py`):
+- Verbindung über `AKARI_DATABASE_URL`, z. B. `postgresql://akari:PASSWORT@localhost:5432/akari`. Ohne sie startet Akari nicht.
+- Tabellen legt Akari beim Start selbst an.
+- Alte JSON-Dateien (`users.json`, `settings.json`, `.akari/state.json`, `.akari/ablage.json`, Drop-Fenster) werden beim ersten Start übernommen und in `*.importiert` umbenannt.
+- `akari db` zeigt Verbindung und Zeilenzahl.
+- Sicherung: `docker compose exec db pg_dump -U akari akari > akari.sql`
 
-1. **Plan:** Claude bekommt jede Seite als Bild mit Koordinatenraster und dazu eine exakte Layoutliste. Darin stehen Textzeilen, Schreiblinien, Tabellengitter und Ankreuzkästchen mit PDF-Koordinaten. Claude antwortet per *Structured Output* mit den Einträgen: Text in Zellen, Text auf Linien, Kreuze, Kreise, Verbindungslinien und ggf. ein angehängtes Lösungsblatt.
-2. **Rendern:** Die Einträge werden blau über das Original gelegt (PyMuPDF, DejaVu Sans). Text wird umbrochen und bei Bedarf verkleinert.
-3. **Prüfen:** Die gerenderten Seiten gehen zurück an Claude. Überdeckt etwas gedruckten Text, ist etwas abgeschnitten oder falsch, kommt eine korrigierte Liste. Das wiederholt sich höchstens `SCHULABLAGE_VERIFY_ROUNDS`-mal, Standard ist 2.
-
-Modell: `claude-opus-5-5` mit adaptivem Denken, `effort: high` und Prompt-Caching. Lehnt Claude eine Anfrage aus Sicherheitsgründen ab, übernimmt per Server-Fallback ein Ersatzmodell (`fallbacks: "default"`). Alles Wichtige (Pläne, Hinweise, Tokenverbrauch) landet in `.schulablage/` im Berufsschulordner.
-
-**Kosten:** Über die API wird nach Verbrauch abgerechnet, grob **0,20–0,50 $ pro 2–4-seitigem Blatt** und etwa **1–2 $ für ein 20-seitiges Skript**. Die geschätzten Kosten jedes Blatts stehen in der Oberfläche.
-
-## Einrichtung
+## Hosten mit Docker
 
 ```bash
-cd ~/Projekte/schulablage
-python3 -m venv .venv && .venv/bin/pip install -e .
-ant auth login        # Anmeldung im Browser (Claude-Console-Konto) – oder: export ANTHROPIC_API_KEY=…
-.venv/bin/schulablage app
+git clone https://github.com/lukaslenhard/Akari.git && cd Akari
+cp .env.example .env          # POSTGRES_PASSWORD setzen, AKARI_ABLAGE auf den Ordner zeigen lassen, Claude-Zugang eintragen
+docker compose up -d --build
+# → http://SERVER:8765/setup  (erstes Konto = Admin)
 ```
 
-`schulablage app` öffnet http://localhost:8765 und überwacht den Ordner.
+- Zwei Container: `db` (PostgreSQL 17, Daten im Volume `db-data`) und `akari` (App + Ordner-Überwachung, LibreOffice für Office-Dateien).
+- `AKARI_ABLAGE` wird zur Ablage des ersten Kontos; weitere Konten landen im Volume `akari-data`.
+- Ausfüllen im Container: `CLAUDE_CODE_OAUTH_TOKEN` (Abo, Token von `claude setup-token`) und/oder `ANTHROPIC_API_KEY` (API).
+- Ohne Claude Code baut das Image schneller und kleiner: `AKARI_WITH_CLAUDE_CODE=0` in `.env`.
+- Über das Internet nur hinter HTTPS (Caddy, Traefik, Tailscale …) und dann `AKARI_COOKIE_SECURE=true`.
+- Status: `docker compose ps` (Healthcheck über `/healthz`, prüft auch die Datenbank), Logs: `docker compose logs -f akari`.
 
-### Als Dienst im Hintergrund (Autostart)
+## Einrichtung ohne Docker (systemd)
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp contrib/schulablage.service ~/.config/systemd/user/
-echo 'ANTHROPIC_API_KEY=sk-ant-…' > ~/.config/schulablage.env && chmod 600 ~/.config/schulablage.env   # falls kein ant-Login
-systemctl --user daemon-reload && systemctl --user enable --now schulablage
-journalctl --user -u schulablage -f     # Log ansehen
+cd ~/Projekte/akari
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev,postgres]'
+cp .env.example .env && $EDITOR .env && docker compose up -d db       # nur die Datenbank
+echo "AKARI_DATABASE_URL=postgresql://akari:PASSWORT@127.0.0.1:5432/akari" >> ~/.config/akari.env
+cp contrib/akari.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now akari
+xdg-open http://localhost:8765/setup
 ```
-
-### Als Web-App im Netz
-
-```bash
-export SCHULABLAGE_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')
-schulablage serve --host 0.0.0.0 --port 8765 --watch
-```
-
-Ohne `SCHULABLAGE_TOKEN` startet `serve` nur auf localhost. Für Zugriff von außerhalb des Heimnetzes gehört ein HTTPS-Reverse-Proxy davor, z. B. Caddy oder Tailscale.
 
 ## Befehle
 
 ```
-schulablage app                 lokale App (Browser + Überwachung)
-schulablage serve [--host H] [--watch]
-schulablage watch               nur Überwachung, ohne Oberfläche
-schulablage fill DATEI… [--force]
-schulablage scan [--all] [--dry]
-schulablage status [-v]
-schulablage init                vorhandene Dateien als Bestand merken
+akari app | serve [--host H] [--watch] | watch
+akari fill DATEI… [--force]          akari scan [--all] [--dry]        akari status [-v]
+akari backend [auto|abo|api]         akari user …                      akari db
+akari ordnen [FACH…] [--apply] [--undo [letzte|alle]]   ganzes Fach von Claude neu in Themen ordnen lassen
+akari umstellen [--apply]            alte Ablage (Lehrjahr-/Kategorie-Ordner) auf dieses Schema bringen
 ```
 
-Global: `--root PFAD` (oder `SCHULABLAGE_ROOT`).
+Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos), `--backend …`. Vor `ordnen --apply` und `umstellen --apply` den Dienst stoppen (`systemctl --user stop akari`). Alle Verschiebungen landen als Journal in `.akari/journal/` und lassen sich mit `akari ordnen --undo alle` zurücknehmen.
 
-## Einstellungen (Umgebungsvariablen)
+## Umgebungsvariablen
 
-| Variable | Standard | |
-|---|---|---|
-| `SCHULABLAGE_ROOT` | `~/Dokumente/Berufsschule` | Berufsschulordner |
-| `SCHULABLAGE_MODEL` | `claude-opus-5-5` | Claude-Modell |
-| `SCHULABLAGE_EFFORT` | `high` | `low` … `max`: Gründlichkeit vs. Kosten |
-| `SCHULABLAGE_VERIFY_ROUNDS` | `2` | Prüfrunden nach dem ersten Rendern |
-| `SCHULABLAGE_TOKEN` | – | Zugangsschlüssel für die Web-App |
+`AKARI_DATABASE_URL` (Pflicht, PostgreSQL), `AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (weitere Ablagen und Sitzungsschlüssel, Standard `~/.local/share/akari`), `AKARI_COOKIE_SECURE`, `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`).
 
 ## Tests
 
+Die Tests brauchen eine eigene PostgreSQL-Datenbank mit „test“ im Namen. Sie wird vor jedem Test geleert; ohne sie werden die Tests übersprungen.
+
 ```bash
-.venv/bin/pip install -e '.[dev]' && .venv/bin/python -m pytest -q
+docker compose up -d db && docker compose exec db createdb -U akari akari_test
+AKARI_TEST_DATABASE_URL=postgresql://akari:PASSWORT@127.0.0.1:5432/akari_test .venv/bin/python -m pytest -q
 ```
 
-Die Tests ersetzen die Claude-API durch einen Fake-Client und kosten nichts.
+Die Tests kosten nichts: Fake-Clients ersetzen die Claude API und Claude Code, und echte Konten, Einstellungen und Paletten werden nie berührt.

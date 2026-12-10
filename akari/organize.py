@@ -1,0 +1,455 @@
+"""Einordnen: Claude schlägt Fach, Thema, Art und Titel vor – ablegen() setzt die (ggf. geänderte) Wahl um.
+Außerdem: ein ganzes Fach einmalig neu ordnen (Plan → apply → undo)."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Callable
+
+import pymupdf
+
+from . import config as C
+from . import library as L
+from .claude_fill import ask_json
+from .naming import ARTEN, EINGANG, clean, display, is_topic, next_number, nfc, number_of, numbered, strip_number
+
+ART_TEXT = """Arten:
+- arbeitsblatt: enthält Aufgaben, Lücken, Tabellen oder Felder zum Bearbeiten (auch Lernsituationen und Skripte MIT Aufgaben)
+- skript: reines Lern-/Infomaterial zum Lesen ohne Aufgaben (Infoblatt, Skript, Folien als PDF, Handout, Übersicht, Musterlösung, Teillösung, Anleitung) – auch wenn es als Word-Datei vorliegt
+- material: alles andere (Software, Code, Bilder, Projekt-/Simulationsdateien, eigene Präsentationen, Gruppeneinteilungen, Organisatorisches)"""
+
+VORSCHLAG_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "fach": {"type": "string"},
+        "thema": {"type": "string"},
+        "thema_ist_neu": {"type": "boolean"},
+        "art": {"type": "string", "enum": list(ARTEN)},
+        "titel": {"type": "string"},
+        "begruendung": {"type": "string"},
+    },
+    "required": ["fach", "thema", "thema_ist_neu", "art", "titel", "begruendung"],
+    "additionalProperties": False,
+}
+
+ORDNEN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "themen": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "dateien": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}, "art": {"type": "string", "enum": list(ARTEN)},
+                                   "titel": {"type": "string"}},
+                    "required": ["id", "art", "titel"], "additionalProperties": False}},
+            },
+            "required": ["name", "dateien"], "additionalProperties": False}},
+    },
+    "required": ["themen"],
+    "additionalProperties": False,
+}
+
+
+def titel(s: str) -> str:
+    """Titel säubern: kein 'ausgefüllt'/'Schüler'-Anhang, keine führende Nummer."""
+    s = re.sub(r"(?i)[_\s-]*(ausgef(ü|ue)llt|schueler|schüler|sus)\b", "", strip_number(s)).strip(" _-")
+    return s or "Ohne Titel"
+
+
+# ---------------------------------------------------------------- Inhalte für Claude
+
+def snippet(p: Path, chars: int = 1200) -> str:
+    try:
+        if p.is_dir():
+            names = [f.relative_to(p).as_posix() for f in sorted(p.rglob("*")) if f.is_file()][:25]
+            return "Ordner mit: " + ", ".join(names)
+        suf = p.suffix.lower()
+        if suf == ".pdf":
+            with pymupdf.open(p) as d:
+                txt = " ".join(d[i].get_text() for i in range(min(2, len(d))))
+                return f"[{len(d)} Seite(n)] " + " ".join(txt.split())[:chars]
+        if suf in C.CONVERTIBLE:
+            pdf = L.convert_to_pdf(p)
+            try:
+                return snippet(pdf, chars)
+            finally:
+                shutil.rmtree(pdf.parent, ignore_errors=True)
+        if suf in {".txt", ".md", ".csv", ".yml", ".yaml", ".py", ".sh", ".html"}:
+            return " ".join(p.read_text(encoding="utf-8", errors="replace").split())[:chars]
+    except Exception as e:  # Inhalt ist nur ein Hinweis – Fehler nicht durchreichen
+        return f"(Inhalt nicht lesbar: {e})"
+    return ""
+
+
+def fach_overview(fach: Path) -> str:
+    state = L.State()
+    lines = []
+    for t in L.topics(fach):
+        e = L.topic_entry(t, fach, state, set())
+        names = "; ".join(f"{x['name']} ({ARTEN[x['art']]})" for x in e["dateien"][:14])
+        lj = f" [{e['lehrjahr']}. Lehrjahr]" if e.get("lehrjahr") else ""
+        lines.append(f"- {t.name}{lj}: {names or '(leer)'}")
+    return "\n".join(lines) or "(noch keine Themen)"
+
+
+# ---------------------------------------------------------------- Vorschlag & Ablegen
+
+def match_fach(name: str) -> Path | None:
+    want = {nfc(name).strip().casefold(), clean(name, 40).casefold()}
+    for f in L.faecher():
+        if nfc(f.name).casefold() in want or clean(f.name, 40).casefold() in want:
+            return f
+    return None
+
+
+def match_topic(fach: Path, name: str) -> Path | None:
+    if not fach.is_dir() or not name.strip():
+        return None
+    want = {nfc(name).casefold(), clean(strip_number(name)).casefold()}
+    for t in L.topics(fach):
+        if nfc(t.name).casefold() in want or clean(strip_number(t.name)).casefold() in want:
+            return t
+    return None
+
+
+def vorschlagen(p: Path, log: Callable[[str], None] = print, fach_fest: str | None = None,
+                thema_fest: str | None = None, name: str | None = None, client=None) -> dict:
+    """Claude schlägt Fach, Thema, Art und Titel vor (ohne etwas zu verschieben)."""
+    fach = match_fach(fach_fest) if fach_fest else L.location(p).fach
+    if fach:
+        kontext = f"Das Fach steht fest: „{fach.name}“ – gib es unverändert zurück.\nVorhandene Themen:\n{fach_overview(fach)}"
+        loc = L.location(p)
+        if loc.topic and not loc.originale and loc.fach == fach:
+            kontext += f"\nDie Datei liegt bereits im Thema „{loc.topic}“ – behalte es, wenn es inhaltlich passt."
+    else:
+        liste = [f"- {f.name}: " + (", ".join(t.name for t in L.topics(f)) or "(noch keine Themen)") for f in L.faecher()]
+        kontext = ("Wähle das Fach aus dieser Liste (Namen exakt übernehmen). Ein neues Fach nur, wenn wirklich keins passt "
+                   "(dann kurzer üblicher Fachname bzw. Kürzel):\n" + ("\n".join(liste) or "(noch keine Fächer)"))
+    if thema_fest:
+        kontext += f"\nDas Thema ist vorgegeben: „{thema_fest}“ (thema_ist_neu=false)."
+    prompt = f"""Ordne eine neue Datei in die Schulablage ein.
+Schema: <Fach>/NN_Thema/NN_Titel – ein Thema ist eine Unterrichtseinheit; alle Dateien eines Themas liegen zusammen.
+
+{ART_TEXT}
+
+{kontext}
+
+Thema: Gehört die Datei inhaltlich zu einem vorhandenen Thema, nimm es (thema = exakter Ordnername, thema_ist_neu = false). Sonst ein neues Thema: kurzer Name ohne Nummer (z. B. „IPv4 Subnetting“), thema_ist_neu = true. Lieber ein passendes vorhandenes Thema als viele Mini-Themen.
+Titel: 2–6 Wörter zum Inhalt (z. B. „Subnetting Zusatzaufgaben“), ohne Nummer, Dateiendung, Lehrerkürzel, Version, Datum und ohne „ausgefüllt“. Kennungen wie „LS03“ oder „Teil 2“ behalten, wenn sie helfen.
+Begründung: ein kurzer Satz auf Deutsch.
+
+Datei: „{name or p.name}“ ({'Ordner' if p.is_dir() else p.suffix.lower() or 'ohne Endung'})
+Inhalt (Anfang): {snippet(p) or '(kein Text)'}"""
+    log("Claude schlägt Fach, Thema und Art vor …")
+    d = ask_json(prompt, VORSCHLAG_SCHEMA, log=log, client=client)
+    f = fach or match_fach(d["fach"])
+    t = match_topic(f, thema_fest or d["thema"]) if f else None
+    return {"fach": f.name if f else clean(d["fach"], 40), "fach_neu": f is None,
+            "thema": t.name if t else display(d["thema"]), "thema_neu": t is None,
+            "art": d["art"], "titel": titel(d["titel"]), "begruendung": d["begruendung"]}
+
+
+def _fach_dir(name: str) -> Path:
+    f = match_fach(name)
+    if f:
+        return f
+    n = clean(name, 40)
+    if n in L.ausgenommen() or n in (EINGANG, C.ORIGINALE) or n.startswith("."):
+        raise ValueError(f"„{name}“ kann kein Fach sein")
+    return L.root() / n
+
+
+def ziel(p: Path, wahl: dict) -> dict:
+    """Wohin würde p mit dieser Wahl wandern? (ohne zu verschieben) → {'pfad', 'thema_ordner', 'neu_fach', 'neu_thema'}"""
+    fach = _fach_dir(wahl["fach"])
+    topic = match_topic(fach, wahl["thema"])
+    new_topic = topic is None
+    if new_topic:
+        topic = fach / numbered(next_number(fach, fach / C.ORIGINALE), wahl["thema"])
+    loc = L.location(p) if L.root() in p.resolve().parents else L.Loc()
+    same = (not new_topic) and loc.fach == fach and loc.topic == topic.name and not loc.rest
+    n = number_of(p.name) if same and number_of(p.name) else next_number(topic, fach / C.ORIGINALE / topic.name)
+    stem = numbered(n, titel(wahl["titel"]))
+    if p.is_file() and L.is_filled(p):
+        dest = topic / f"{stem}{C.FILLED_MARK}.pdf"
+    elif loc.originale:
+        dest = fach / C.ORIGINALE / topic.name / f"{stem}{p.suffix.lower()}"
+    else:
+        dest = topic / (stem if p.is_dir() else f"{stem}{p.suffix.lower()}")
+    return {"pfad": dest, "thema_ordner": topic, "neu_fach": not fach.exists(), "neu_thema": new_topic}
+
+
+def ablegen(p: Path, wahl: dict, log: Callable[[str], None] = print) -> Path:
+    """Datei (oder Ordner) nach der Wahl {fach, thema, art, titel} umbenennen und verschieben – mit Originalen."""
+    if wahl.get("art") not in ARTEN:
+        raise ValueError("Art fehlt oder ist unbekannt")
+    z = ziel(p, wahl)
+    dest = z["pfad"]
+    fach = z["thema_ordner"].parent
+    (fach / C.ORIGINALE).mkdir(parents=True, exist_ok=True)
+    origs = L.originals_for(p) if p.is_file() and L.is_filled(p) else []
+    pairs = []
+    if p.resolve() != dest.resolve():
+        old = L.rel(p) if L.root() in p.resolve().parents else None
+        new = L.move(p, dest)
+        if old:
+            pairs.append([old, L.rel(new)])
+        L.remove_empty_dirs(p.parent) if L.root() in p.resolve().parents else None
+    else:
+        new = p
+    for o in origs:
+        od = fach / C.ORIGINALE / z["thema_ordner"].name / (L.base_stem(new) + o.suffix.lower())
+        if o.resolve() != od.resolve():
+            old = L.rel(o)
+            on = L.move(o, od)
+            pairs.append([old, L.rel(on)])
+            L.remove_empty_dirs(o.parent)
+    after_moves(pairs)
+    state = L.State()
+    state.set_art(L.rel(new), wahl["art"])
+    if z["neu_thema"] and wahl.get("lehrjahr"):
+        state.set_thema(L.rel(z["thema_ordner"]), lehrjahr=int(wahl["lehrjahr"]))
+    log(f"Abgelegt: {L.rel(new)}  ({ARTEN[wahl['art']]})")
+    return new
+
+
+def einordnen(p: Path, log: Callable[[str], None] = print, thema_fest: str | None = None,
+              fach_hint: Path | None = None, client=None) -> tuple[Path, str]:
+    """Automatisch: Vorschlag holen und direkt ablegen. → (neuer Pfad, art)"""
+    v = vorschlagen(p, log, fach_fest=fach_hint.name if fach_hint else None, thema_fest=thema_fest, client=client)
+    log(f"Vorschlag: {v['fach']} / {v['thema']} / {ARTEN[v['art']]} – {v['begruendung'][:160]}")
+    return ablegen(p, v, log), v["art"]
+
+
+def umkategorisieren(p: Path, art: str) -> Path:
+    """Nur die Art ändern – die Datei bleibt, wo sie ist (Themenordner sind nicht nach Art getrennt)."""
+    L.State().set_art(L.rel(p), art)
+    return p
+
+
+def after_moves(pairs: list[list[str]]):
+    state = L.State()
+    specs = L.state_dir() / "specs"
+    for a, b in pairs:
+        state.rename(a, b)
+        sp = specs / (a.replace("/", "__") + ".json")
+        if sp.exists():
+            sp.rename(specs / (b.replace("/", "__") + ".json"))
+
+
+# ---------------------------------------------------------------- Neuordnen (Bestand eines Fachs)
+
+def _walk(d: Path, top: bool = False):
+    for e in sorted(d.iterdir(), key=lambda x: nfc(x.name).lower()):
+        if e.name.startswith(".") or e.name == C.ORIGINALE:
+            continue
+        if e.is_file():
+            yield e
+        elif (top and is_topic(e.name)) or L._only_docs(e):
+            yield from _walk(e)
+        else:
+            yield e
+
+
+def collect(fach: Path) -> list[dict]:
+    """Alle Einträge eines Fachs als Einheiten (ausgefüllt + Originale gehören zusammen)."""
+    state = L.State()
+    items, used = [], set()
+    for f in _walk(fach, top=True):
+        if f.is_file() and L.has_filled_sibling(f):
+            continue
+        kind = "ausgefuellt" if f.is_file() and L.is_filled(f) else ("ordner" if f.is_dir() else "datei")
+        origs = L.originals_for(f) if kind == "ausgefuellt" else []
+        used.update(origs)
+        loc = L.location(f)
+        lj = state.thema(L.rel(loc.fach / loc.topic)).get("lehrjahr") if loc.topic else None
+        items.append({"main": f, "kind": kind, "originale": origs, "art": L.art_of(f, state), "lehrjahr": lj})
+    odir = fach / C.ORIGINALE
+    if odir.is_dir():
+        groups: dict[tuple, list[Path]] = {}
+        for o in sorted(odir.rglob("*")):
+            if o.is_file() and o not in used and o.parent.name != "ZIP-Archive":
+                groups.setdefault((o.parent, nfc(o.stem)), []).append(o)
+        for grp in groups.values():
+            grp.sort(key=lambda q: q.suffix.lower() != ".pdf")
+            items.append({"main": grp[0], "kind": "original_ohne_ausgefuellt", "originale": grp[1:], "art": "arbeitsblatt",
+                          "lehrjahr": None})
+    for i, it in enumerate(items):
+        it["id"] = i
+    return items
+
+
+def plan(fach: Path, log: Callable[[str], None] = print, client=None) -> dict:
+    items = collect(fach)
+    if not items:
+        return {"fach": L.rel(fach), "moves": [], "themen": [], "arten": {}, "lehrjahre": {}}
+    lines = []
+    for it in items:
+        art = {"ausgefuellt": "ausgefülltes Arbeitsblatt", "ordner": "Ordner", "datei": f"Datei ({ARTEN[it['art']]}?)",
+               "original_ohne_ausgefuellt": "Original ohne ausgefüllte Version"}[it["kind"]]
+        lj = f" | {it['lehrjahr']}. Lehrjahr" if it["lehrjahr"] else ""
+        lines.append(f"{it['id']} | {it['main'].relative_to(fach).as_posix()} | {art}{lj} | {snippet(it['main'], 260)}")
+    prompt = f"""Ordne ALLE Dateien des Fachs „{fach.name}“ neu in Themenordner.
+Schema: NN_Thema/NN_Titel – Nummern vergibt das Programm in der Reihenfolge deiner Liste.
+
+{ART_TEXT}
+Ausgefüllte Arbeitsblätter sind immer „arbeitsblatt“.
+
+Themen: Unterrichtseinheiten in zeitlicher Reihenfolge (frühere Lehrjahre zuerst, dann an vorhandenen Nummern und Lernsituationen orientiert). Zusammengehöriges (gleiches Dokument in mehreren Formaten, Begleitmaterial, Präsentation zur Gruppenarbeit) kommt ins gleiche Thema. Lieber wenige aussagekräftige Themen. Themenname kurz, ohne Nummer.
+Titel: 2–6 Wörter zum Inhalt, ohne Nummer, Endung, Lehrerkürzel, Version, Datum und ohne „ausgefüllt“; Kennungen wie „LS03“, „6b“ oder „Teil 2“ behalten. Innerhalb eines Themas in sinnvoller Reihenfolge auflisten.
+Jede id GENAU einmal verwenden.
+
+Einträge (id | bisheriger Ort | Art | Textanfang):
+""" + "\n".join(lines)
+    log(f"Claude plant {fach.name} ({len(items)} Einträge) …")
+    d = ask_json(prompt, ORDNEN_SCHEMA, log=log, effort="high", client=client)
+    return build_plan(fach, items, d["themen"])
+
+
+def build_plan(fach: Path, items: list[dict], themen: list[dict]) -> dict:
+    """Themenliste [{name, dateien:[{id, art, titel}]}] → konkrete Verschiebungen."""
+    by_id = {it["id"]: it for it in items}
+    seen: set[int] = set()
+    moves: list[tuple[Path, Path]] = []
+    arten: dict[str, str] = {}
+    lehrjahre: dict[str, int] = {}
+    themen_out = []
+    planned: set[Path] = set()
+
+    def target(dst: Path) -> Path:
+        base, i = dst, 2
+        while dst in planned:
+            dst = base.with_name(f"{base.stem} ({i}){base.suffix}"); i += 1
+        planned.add(dst)
+        return dst
+
+    def relp(x: Path) -> str:
+        return x.resolve().relative_to(L.root()).as_posix()
+
+    themen = list(themen)
+    missing = [i for i in by_id if i not in {x["id"] for t in themen for x in t["dateien"]}]
+    if missing:
+        themen.append({"name": "Sonstiges", "dateien": [{"id": i, "art": by_id[i]["art"],
+                                                          "titel": strip_number(by_id[i]["main"].stem)} for i in missing]})
+    tn = 0
+    for t in themen:
+        entries = [x for x in t["dateien"] if x["id"] in by_id and x["id"] not in seen]
+        if not entries:
+            continue
+        tn += 1
+        tname = numbered(tn, t["name"])
+        tdir, odir = fach / tname, fach / C.ORIGINALE / tname
+        listing, ljs = [], Counter()
+        for k, x in enumerate(entries, 1):
+            seen.add(x["id"])
+            it = by_id[x["id"]]
+            art = "arbeitsblatt" if it["kind"] in ("ausgefuellt", "original_ohne_ausgefuellt") else x["art"]
+            if it["lehrjahr"]:
+                ljs[it["lehrjahr"]] += 1
+            stem = numbered(k, titel(x["titel"]))
+            main = it["main"]
+            if it["kind"] == "ausgefuellt":
+                dst = target(tdir / f"{stem}{C.FILLED_MARK}.pdf")
+                moves.append((main, dst)); arten[relp(dst)] = art
+                for o in it["originale"]:
+                    moves.append((o, target(odir / f"{stem}{o.suffix.lower()}")))
+            elif it["kind"] == "original_ohne_ausgefuellt":
+                for o in [main] + it["originale"]:
+                    moves.append((o, target(odir / f"{stem}{o.suffix.lower()}")))
+            else:
+                for o in [main] + it["originale"]:
+                    dst = target(tdir / (stem if o.is_dir() else f"{stem}{o.suffix.lower()}"))
+                    moves.append((o, dst)); arten[relp(dst)] = art
+            src = main.relative_to(fach).as_posix() if fach in main.parents else L.rel(main)
+            listing.append(f"{stem}  [{ARTEN[art]}]   ← {src}")
+        if ljs:
+            lehrjahre[relp(tdir)] = ljs.most_common(1)[0][0]
+        themen_out.append({"thema": tname, "dateien": listing})
+    moves = [(a, b) for a, b in moves if a.resolve() != b.resolve()]
+    return {"fach": L.rel(fach), "themen": themen_out, "arten": arten, "lehrjahre": lehrjahre,
+            "moves": [[L.rel(a), relp(b)] for a, b in moves]}
+
+
+def _journal_dir() -> Path:
+    return L.state_dir() / "journal"
+
+
+def apply(pl: dict, log: Callable[[str], None] = print, name: str | None = None) -> Path | None:
+    """Plan ausführen: erst alles in einen Zwischenordner, dann an die Zielorte. Journal für Undo."""
+    if not pl["moves"]:
+        return None
+    stage = L.state_dir() / f"ordnen-{time.strftime('%Y%m%d-%H%M%S')}"
+    stage.mkdir(parents=True)
+    staged = []
+    for i, (a, b) in enumerate(pl["moves"]):
+        src = L.safe_path(a)
+        tmp = stage / f"{i:04d}_{src.name}"
+        shutil.move(str(src), tmp)
+        staged.append((tmp, L.safe_path(b), a, b))
+    done = []
+    for tmp, dst, a, b in staged:
+        if dst.exists():
+            dst = L.unique(dst)
+            b = L.rel(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tmp), dst)
+        done.append([a, b])
+    stage.rmdir()
+    after_moves(done)
+    state = L.State()
+    for r, art in pl.get("arten", {}).items():
+        if (L.root() / r).exists():
+            state.set_art(r, art)
+    for r, lj in pl.get("lehrjahre", {}).items():
+        state.set_thema(r, lehrjahr=lj)
+    for fr in {pl["fach"], *pl.get("weitere", [])}:
+        _cleanup(L.root() / fr)
+    j = _journal_dir() / f"{name or 'ordnen'}-{time.strftime('%Y%m%d-%H%M%S')}-{clean(pl['fach'], 40)}.json"
+    j.parent.mkdir(parents=True, exist_ok=True)
+    j.write_text(json.dumps({"fach": pl["fach"], "weitere": pl.get("weitere", []), "moves": done},
+                            ensure_ascii=False, indent=1), encoding="utf-8")
+    log(f"{len(done)} Verschiebungen – Journal: {L.rel(j)}")
+    return j
+
+
+def _cleanup(d: Path):
+    if not d.is_dir():
+        return
+    for x in sorted((x for x in d.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
+        if not any(x.iterdir()) and x.name != C.ORIGINALE:
+            x.rmdir()
+    if not any(d.iterdir()) and d.parent == L.root() and d.name.endswith("Lehrjahr"):
+        d.rmdir()
+
+
+def undo(journal: Path, log: Callable[[str], None] = print):
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    back = []
+    for a, b in reversed(data["moves"]):
+        src, dst = L.safe_path(b), L.safe_path(a)
+        if not src.exists():
+            log(f"fehlt, übersprungen: {b}")
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), dst)
+        back.append([b, a])
+    after_moves(back)
+    for fr in {data["fach"], *data.get("weitere", [])}:
+        _cleanup(L.root() / fr)
+    journal.rename(journal.with_suffix(".rueckgaengig.json"))
+    log(f"{len(back)} Verschiebungen rückgängig gemacht.")
+
+
+def describe(pl: dict) -> str:
+    out = [f"== {pl['fach']}"]
+    for t in pl["themen"]:
+        lj = pl.get("lehrjahre", {}).get(f"{pl['fach']}/{t['thema']}")
+        out.append(f"  {t['thema']}" + (f"   ({lj}. Lehrjahr)" if lj else ""))
+        out += [f"      {x}" for x in t["dateien"]]
+    return "\n".join(out)

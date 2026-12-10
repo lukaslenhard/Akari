@@ -1,0 +1,14 @@
+[Unit]
+Description=Akari – Berufsschulordner überwachen und Arbeitsblätter mit Claude ausfüllen
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+# braucht AKARI_DATABASE_URL in ~/.config/akari.env (PostgreSQL, z. B. `docker compose up -d db`)
+EnvironmentFile=-%h/.config/akari.env
+ExecStart=%h/Projekte/akari/.venv/bin/akari app --no-browser
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

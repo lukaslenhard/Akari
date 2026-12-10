@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="core" cx="50%" cy="40%" r="65%">
+      <stop offset="0"   stop-color="#{{text}}"/>
+      <stop offset=".5"  stop-color="#{{gold}}"/>
+      <stop offset="1"   stop-color="#{{ember}}"/>
+    </radialGradient>
+  </defs>
+
+  <!-- glow: solid rings around the lantern -->
+  <circle cx="256" cy="330" r="168" fill="none" stroke="#{{ember}}" stroke-width="10" stroke-dasharray="26 22"/>
+  <circle cx="256" cy="330" r="134" fill="none" stroke="#{{gold}}"  stroke-width="8"  stroke-dasharray="14 20"/>
+
+  <!-- wings -->
+  <ellipse cx="168" cy="214" rx="70" ry="132" transform="rotate(-34 168 214)"
+           fill="#{{overlay}}" stroke="#{{text}}" stroke-width="12"/>
+  <ellipse cx="344" cy="214" rx="70" ry="132" transform="rotate(34 344 214)"
+           fill="#{{overlay}}" stroke="#{{text}}" stroke-width="12"/>
+  <path d="M150 170 L196 250 M362 170 L316 250" stroke="#{{subtext}}" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- antennae -->
+  <path d="M236 118 C220 78 192 54 150 44" fill="none" stroke="#{{sand}}" stroke-width="14" stroke-linecap="round"/>
+  <path d="M276 118 C292 78 320 54 362 44" fill="none" stroke="#{{sand}}" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="150" cy="44" r="14" fill="#{{gold}}"/>
+  <circle cx="362" cy="44" r="14" fill="#{{gold}}"/>
+
+  <!-- head + thorax -->
+  <circle cx="256" cy="146" r="42" fill="#{{sand}}"/>
+  <ellipse cx="256" cy="214" rx="56" ry="42" fill="#{{ember}}"/>
+
+  <!-- the lantern: glowing abdomen -->
+  <ellipse cx="256" cy="334" rx="74" ry="108" fill="url(#core)"/>
+  <path d="M200 300 Q256 318 312 300 M194 350 Q256 368 318 350 M206 398 Q256 414 306 398"
+        fill="none" stroke="#{{ember}}" stroke-width="9" stroke-linecap="round"/>
+
+  <!-- other fireflies -->
+  <circle cx="70"  cy="110" r="16" fill="#{{gold}}"/>
+  <circle cx="452" cy="104" r="12" fill="#{{gold}}"/>
+  <circle cx="460" cy="430" r="18" fill="#{{gold}}"/>
+  <circle cx="52"  cy="420" r="12" fill="#{{gold}}"/>
+</svg>
