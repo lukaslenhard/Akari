@@ -86,6 +86,11 @@
   .s-fehler { color: var(--red); border-color: color-mix(in srgb, var(--red) 50%, transparent); }
   @keyframes glow { 50% { box-shadow: 0 0 10px color-mix(in srgb, var(--ember) 55%, transparent); } }
   .empty { color: var(--subtext); padding: 40px 0; text-align: center; }
+  /* ---------- Zusammenfassungen */
+  .zf { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 45%, transparent); }
+  .btn.zfbtn { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 35%, var(--line)); }
+  .btn.zfbtn:hover { border-color: var(--gold); }
+  .thead .zfbtn { padding: 1px 8px; font-size: 11.5px; }
   /* ---------- Kacheln */
   .vtoggle { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .vtoggle button { border: 0; background: none; padding: 4px 10px; cursor: pointer; color: var(--subtext); font-size: 12.5px; }
@@ -298,6 +303,7 @@ let ARTEN = { arbeitsblatt: "Arbeitsblatt", skript: "Skript", material: "Materia
 let ME = null, data = null, sel = localStorage.getItem("ak_sel"), search = "";
 let closed = new Set(JSON.parse(localStorage.getItem("ak_closed") || "[]"));
 let layout = localStorage.getItem("ak_layout") || "kacheln";
+let zfBusy = new Set();   // rel von Themen/Fächern, deren Zusammenfassung gerade entsteht
 let current = null, view = null, zoom = +(localStorage.getItem("ak_zoom") || 860), showSol = true;
 
 function el(tag, attrs = {}, ...kids) {
@@ -354,7 +360,9 @@ function renderList() {
   const inp = el("input", { type: "search", placeholder: "Suchen …", value: search, oninput: e => { search = e.target.value; renderList(); const i = $("#list input[type=search]"); i.focus(); i.setSelectionRange(search.length, search.length); } });
   const nFiles = f.themen.reduce((a, t) => a + t.dateien.length, 0);
   box.append(el("div", { class: "fachhead" }, el("h2", {}, f.name.replace(/_/g, " ")),
-    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`), el("span", { class: "spacer" }),
+    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`),
+    zfButton(f.rel || f.name, (f.themen.find(t => t.name === "00_Zusammenfassung")?.dateien || []).some(d => d.zusammenfassung), "Fach zusammenfassen", `das ganze Fach ${f.name.replace(/_/g, " ")}`),
+    el("span", { class: "spacer" }),
     el("div", { class: "vtoggle", role: "group", "aria-label": "Ansicht" },
       ...[["kacheln", "▦ Kacheln"], ["liste", "☰ Liste"]].map(([k, label]) => el("button", { class: layout === k ? "on" : "", "aria-pressed": String(layout === k),
         onclick: () => { layout = k; localStorage.setItem("ak_layout", k); renderList(); } }, label))),
@@ -372,6 +380,7 @@ function renderList() {
       el("div", { class: "thead", onclick: () => toggleTopic(t.rel) },
         el("span", { class: "nr" }, t.nr != null ? String(t.nr).padStart(2, "0") : "–"), el("span", { class: "tt" }, t.titel),
         t.lehrjahr ? el("span", { class: "lj" }, `${t.lehrjahr}. Lehrjahr`) : null, el("span", { class: "spacer" }),
+        t.sortiert && t.name !== "00_Zusammenfassung" ? zfButton(t.rel, t.dateien.some(d => d.zusammenfassung), "Zusammenfassen", `das Thema „${t.titel}“`) : null,
         ...cnt.map(([a, n]) => el("span", { class: "art " + a }, `${n} ${n !== 1 ? { arbeitsblatt: "Arbeitsblätter", skript: "Skripte", material: "Material" }[a] : ARTEN[a]}`)),
         el("span", { class: "muted" }, isClosed ? "▸" : "▾")),
       el("div", { class: "tbody" }, tiles ? el("div", { class: "ftiles" }, ...files.map(d => fileTile(d, t, f))) : files.map(d => fileRow(d, t, f)))));
@@ -379,6 +388,18 @@ function renderList() {
   if (!shown) box.append(el("div", { class: "empty" }, q ? "Nichts gefunden." : "Dieses Fach ist leer."));
   box.scrollTop = keep;
 }
+function zfButton(rel, exists, label, what) {
+  const busy = zfBusy.has(rel);
+  return el("button", { class: "btn xs zfbtn", disabled: busy, title: busy ? "Zusammenfassung wird erstellt …"
+      : (exists ? `Zusammenfassung für ${what} neu erstellen (alte Version wird gesichert)` : `Claude fasst ${what} als Lern-PDF zusammen`),
+    onclick: e => { e.stopPropagation(); summarize(rel, exists, what); } },
+    busy ? [el("span", { class: "spin" }), " läuft …"] : "✦ " + (exists ? label.replace("zusammenfassen", "neu zusammenfassen").replace(/^Zusammenfassen$/, "Neu zusammenfassen") : label));
+}
+async function summarize(rel, exists, what) {
+  if (exists && !confirm(`Zusammenfassung für ${what} neu erstellen? Die bisherige Version wird in .akari/backup gesichert.`)) return;
+  try { await post("/api/zusammenfassung", { rel }); zfBusy.add(rel); renderList(); openJobs(); loadJobs(); } catch (e) { toast(e.message); }
+}
+const zfChip = d => d.zusammenfassung ? el("span", { class: "chip zf" }, "✦ Zusammenfassung") : el("span", { class: "art " + d.art }, ARTEN[d.art]);
 const canFill = d => d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status);
 function fileTile(d, t, f) {
   const key = d.filled || d.rel, active = current && current.key === key;
@@ -396,7 +417,7 @@ function fileTile(d, t, f) {
   const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : "";
   return el("div", { class: "tile" + (active ? " active" : ""), title: d.name + (note ? "\n" + note : ""), onclick: () => openFile(d) },
     pv, el("div", { class: "nm" }, d.name),
-    el("div", { class: "meta" }, el("span", { class: "art " + d.art }, ARTEN[d.art]),
+    el("div", { class: "meta" }, zfChip(d),
       showStatus ? el("span", { class: "chip s-" + d.status }, STATUS[d.status] || d.status) : null),
     canFill(d) ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null);
 }
@@ -411,7 +432,7 @@ function fileRow(d, t, f) {
   return el("div", { class: "row" + (active ? " active" : ""), onclick: () => openFile(d) },
     el("span", { class: "rn" }, d.nr != null ? String(d.nr).padStart(2, "0") : ""),
     el("span", {}, d.filled ? "✅" : ICON[d.typ] || "📎"), el("span", { class: "nm" }, d.name),
-    el("span", { class: "art " + d.art }, ARTEN[d.art]),
+    zfChip(d),
     showStatus ? el("span", { class: "chip s-" + d.status }, STATUS[d.status] || d.status) : null,
     fillBtn, el("span", { class: "acts" + (d.status === "fehler" ? " show" : "") }, ...acts),
     note && active ? el("div", { class: "note" }, note) : null);
@@ -693,11 +714,13 @@ $("#jobsClose").onclick = () => $("#jobs").classList.remove("show");
 let lastActive = 0;
 async function loadJobs() {
   const jobs = await api("/api/jobs");
-  const active = jobs.filter(j => j.status === "wartet" || j.status === "läuft").length;
+  const running = jobs.filter(j => j.status === "wartet" || j.status === "läuft"), active = running.length;
+  const zf = new Set(running.filter(j => j.kind === "zusammenfassung").map(j => j.rel));
+  if ([...zf].join("|") !== [...zfBusy].join("|")) { zfBusy = zf; if (data) renderList(); }
   $("#jobCount").textContent = active ? `(${active} aktiv)` : "";
   $("#jobList").replaceChildren(...(jobs.length ? jobs.map(j => {
     const cls = { "läuft": "in_arbeit", wartet: "warteschlange", fehler: "fehler" }[j.status] || "ausgefuellt";
-    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
+    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, (j.kind === "zusammenfassung" ? "✦ Zusammenfassung: " : "") + j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
       j.log.length ? el("pre", {}, j.log.join("\n")) : null);
   }) : [el("div", { class: "empty" }, "Noch keine Aufträge.")]));
   if (active !== lastActive) { lastActive = active; loadTree(); }

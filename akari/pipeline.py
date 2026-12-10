@@ -167,9 +167,9 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
 class Job:
     _ids = itertools.count(1)
 
-    def __init__(self, path: Path, force: bool, thema: str | None = None, attempt: int = 0):
+    def __init__(self, path: Path, force: bool, thema: str | None = None, attempt: int = 0, kind: str = "ausfuellen"):
         self.id = next(self._ids)
-        self.path, self.force, self.thema, self.attempt = path, force, thema, attempt
+        self.path, self.force, self.thema, self.attempt, self.kind = path, force, thema, attempt, kind
         self.root = L.root()
         self.rel = L.rel(path)
         self.status = "wartet"
@@ -177,7 +177,7 @@ class Job:
         self.created = time.strftime("%H:%M:%S")
 
     def to_dict(self):
-        return {"id": self.id, "rel": self.rel, "status": self.status, "log": self.log[-40:], "created": self.created}
+        return {"id": self.id, "rel": self.rel, "kind": self.kind, "status": self.status, "log": self.log[-40:], "created": self.created}
 
 
 class Worker(threading.Thread):
@@ -198,17 +198,18 @@ class Worker(threading.Thread):
         with self.lock:
             return [j.to_dict() for j in reversed(self.jobs.values()) if j.root == r]
 
-    def submit(self, path: Path, force: bool = False, thema: str | None = None, attempt: int = 0) -> Job:
+    def submit(self, path: Path, force: bool = False, thema: str | None = None, attempt: int = 0,
+               kind: str = "ausfuellen") -> Job:
         r = L.rel(path)
         with self.lock:
             for j in self.jobs.values():
-                if j.rel == r and j.root == L.root() and j.status in ("wartet", "läuft"):
+                if j.rel == r and j.kind == kind and j.root == L.root() and j.status in ("wartet", "läuft"):
                     return j
-            job = Job(path, force, thema, attempt)
+            job = Job(path, force, thema, attempt, kind)
             self.jobs[job.id] = job
             while len(self.jobs) > 200:
                 self.jobs.popitem(last=False)
-        if not force:
+        if not force and kind == "ausfuellen":
             L.State().set(r, "warteschlange")
         self.q.put(job)
         return job
@@ -230,7 +231,12 @@ class Worker(threading.Thread):
         def moved(newp, job=job):
             job.rel = L.rel(newp)
         try:
-            job.status = process(job.path, log, job.force, thema=job.thema, on_move=moved)
+            if job.kind == "zusammenfassung":
+                from .summary import summarize
+                summarize(job.path, log)
+                job.status = "fertig"
+            else:
+                job.status = process(job.path, log, job.force, thema=job.thema, on_move=moved)
         except Exception as e:
             job.status = "fehler"
             log(f"FEHLER: {e}")
@@ -258,6 +264,10 @@ class Worker(threading.Thread):
         """Nach Verbindungsfehler: nur erneut einreihen, wenn die Datei noch da ist und weiter auf Fehler steht."""
         with L.use_root(job.root):
             p = L.root() / job.rel
+            if job.kind == "zusammenfassung":
+                if p.is_dir():
+                    self.submit(p, force=True, attempt=job.attempt + 1, kind=job.kind)
+                return
             if not p.exists() or (L.State().get(job.rel) or {}).get("status") != "fehler":
                 return  # inzwischen erledigt, verschoben oder von Hand neu gestartet
             self.submit(p, force=job.force, thema=None, attempt=job.attempt + 1)

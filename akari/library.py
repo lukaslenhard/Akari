@@ -482,7 +482,7 @@ def _entry(p: Path, state: State, busy: set[str]) -> dict:
     return {"name": display(p.name if is_dir else p.stem), "nr": number_of(p.name), "rel": r, "art": art_of(p, state),
             "typ": "ordner" if is_dir else p.suffix.lower().lstrip("."), "filled": None, "original": None,
             "status": "in_arbeit" if r in busy else st.get("status", "neu"), "note": st.get("note", ""),
-            "kosten": st.get("kosten", ""), "anzahl": sum(1 for f in p.rglob("*") if f.is_file()) if is_dir else None,
+            "kosten": st.get("kosten", ""), "zusammenfassung": bool(st.get("zusammenfassung")), "anzahl": sum(1 for f in p.rglob("*") if f.is_file()) if is_dir else None,
             "viewable": (not is_dir) and p.suffix.lower() in VIEWABLE,
             "fillable": (not is_dir) and p.suffix.lower() in C.FILLABLE | C.CONVERTIBLE}
 

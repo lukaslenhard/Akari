@@ -282,6 +282,15 @@ def create_app(watch: bool = False) -> FastAPI:
             raise HTTPException(404, "Datei nicht gefunden")
         return worker.submit(p, force=True).to_dict()
 
+    @app.post("/api/zusammenfassung")
+    def api_zusammenfassung(req: RelReq):
+        """Zusammenfassung für ein Thema oder ein Fach im Hintergrund erstellen lassen."""
+        from .summary import kind_of
+        p = _path(req.rel)
+        if kind_of(p) is None:
+            raise HTTPException(400, "Zusammenfassen geht nur für ein Fach oder ein Thema")
+        return worker.submit(p, force=True, kind="zusammenfassung").to_dict()
+
     @app.post("/api/ignore")
     def api_ignore(req: RelReq):
         p = umkategorisieren(_path(req.rel), "skript")

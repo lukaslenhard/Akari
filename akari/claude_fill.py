@@ -242,9 +242,12 @@ class ApiBackend:
         self.messages += [{"role": "assistant", "content": self.raw}, {"role": "user", "content": content}]
         return self._call(REVIEW_SCHEMA, result)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
+        for name, text in (files or {}).items():
+            prompt += f'\n\n<datei name="{name}">\n{text}\n</datei>'
         self.messages = [{"role": "user", "content": prompt}]
-        return self._call(schema, result, effort=effort, system=ASK_SYSTEM)
+        return self._call(schema, result, effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         pass
@@ -319,9 +322,20 @@ class AboBackend:
         intro = "Lies mit dem Read-Werkzeug die gerenderten Seiten: " + "; ".join(names) + ".\n"
         return self._run(intro + prompt, REVIEW_SCHEMA, result)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
         self.session = None
-        return self._run(prompt, schema, result, tools="", effort=effort, system=ASK_SYSTEM)
+        if not files:
+            return self._run(prompt, schema, result, tools="", effort=effort, system=system or ASK_SYSTEM)
+        # größere Texte als Dateien übergeben (Kommandozeilen-Argumente sind auf 128 KB begrenzt)
+        names = []
+        for i, (name, text) in enumerate(files.items(), 1):
+            fn = f"material_{i:02d}.txt"
+            (self.dir / fn).write_text(f"# {name}\n\n{text}", encoding="utf-8")
+            names.append(f"{fn} ({name})")
+        prompt += ("\n\nLies mit dem Read-Werkzeug ALLE diese Dateien aus dem aktuellen Ordner, bevor du antwortest: "
+                   + "; ".join(names))
+        return self._run(prompt, schema, result, tools="Read", effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -414,18 +428,30 @@ class Filler:
 
 
 def ask_json(prompt: str, schema: dict, log: Callable[[str], None] = print, effort: str = "medium",
-             backend: str | None = None, client: anthropic.Anthropic | None = None) -> dict:
-    """Reine Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen)."""
+             backend: str | None = None, client: anthropic.Anthropic | None = None,
+             files: dict[str, str] | None = None, system: str = "", usage: dict | None = None) -> dict:
+    """Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen).
+
+    files: zusätzliche Texte (Name → Inhalt); usage: wird mit backend/Token/Kosten befüllt."""
     order = ["api"] if client is not None else settings.backend_order(backend)
+    net = None
     for k, name in enumerate(order):
         b = None
         try:
             b = ApiBackend(client) if name == "api" else AboBackend()
-            return b.ask(prompt, schema, effort, FillResult(is_worksheet=False, reason="", backend=name))
+            res = FillResult(is_worksheet=False, reason="", backend=name)
+            out = b.ask(prompt, schema, effort, res, files=files, system=system)
+            if usage is not None:
+                usage.update(backend=name, tokens=res.usage, kosten=res.cost_usd())
+            return out
         except FillError as e:
+            if isinstance(e, RetryableFillError) and net is None:
+                net = e
             if k + 1 < len(order):
                 log(f"{name} fehlgeschlagen ({e}) – versuche {order[k + 1]} …")
                 continue
+            if net is not None and not isinstance(e, RetryableFillError):
+                raise RetryableFillError(f"{net} (danach: {e})") from e
             raise
         finally:
             if b:
