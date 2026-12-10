@@ -14,6 +14,10 @@ from .common import INLINE_TYPES, Wahl, check_wahl, safe_path, worker
 router = APIRouter()
 
 
+class IdReq(BaseModel):
+    id: str
+
+
 class RelReq(BaseModel):
     rel: str
 
@@ -49,6 +53,25 @@ def api_fill(req: RelReq, request: Request):
     if not p.is_file():
         raise HTTPException(404, "Datei nicht gefunden")
     return worker(request).submit(p, force=True).to_dict()
+
+
+@router.post("/api/loeschen")
+def api_loeschen(req: RelReq, request: Request):
+    """In den Papierkorb (.akari/papierkorb) – mit Rückgängig."""
+    from .. import trash
+    try:
+        return trash.delete(safe_path(req.rel), busy=worker(request).busy())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/api/wiederherstellen")
+def api_wiederherstellen(req: IdReq):
+    from .. import trash
+    try:
+        return {"pfade": trash.restore(req.id)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/api/zusammenfassung")

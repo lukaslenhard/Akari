@@ -328,6 +328,17 @@ class State:
             self.data["themen"].setdefault(relpath, {}).update(values)
             self.save()
 
+    def files(self) -> dict[str, dict]:
+        """Kopie aller Datei-Einträge (zum Durchgehen, während sich der Stand ändert)."""
+        with _lock:
+            return dict(self.data["files"])
+
+    def set_many(self, entries: dict[str, dict]):
+        """Gespeicherte Einträge unverändert zurückschreiben (z. B. aus dem Papierkorb)."""
+        with _lock:
+            self.data["files"].update(entries)
+            self.save()
+
     def pop(self, relpath: str) -> dict | None:
         with _lock:
             v = self.data["files"].pop(relpath, None)

@@ -73,6 +73,10 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 3. Akari legt die Einträge blau über das Original (`*_ausgefuellt.pdf`), das leere Original wandert nach `Originale/`.
 4. Eine Prüfrunde (mittlerer Effort, ohne den Plan-Kontext): Claude sieht nur die gerenderten Seiten mit Einträgen und meldet Korrekturen für einzelne Einträge.
 
+### Löschen
+
+🗑 auf jeder Kachel/Zeile oder „Löschen“ im Viewer legt den Eintrag in den Papierkorb `.akari/papierkorb/` – bei ausgefüllten Arbeitsblättern zusammen mit dem leeren Original. Direkt danach bietet Akari „Rückgängig“ an; sonst liegen die Dateien im Papierkorb unter ihrem alten Pfad. Ganze Fächer lassen sich so nicht löschen.
+
 ### Zusammenfassungen
 
 - **✦ Zusammenfassen** im Kopf jedes Themas: Claude liest alle Dateien des Themas (bei Arbeitsblättern die ausgefüllte Version mit Lösungen) und erstellt ein Lern-PDF mit Überblick, Kernaussagen, Fachbegriffen, Merksätzen und Übungsfragen. Es liegt als Skript im Thema (`NN_Zusammenfassung.pdf`).
