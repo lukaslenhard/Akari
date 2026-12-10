@@ -1,0 +1,12 @@
+[Unit]
+Description=Akari – Berufsschulordner überwachen und Arbeitsblätter mit Claude ausfüllen
+After=network-online.target
+
+[Service]
+EnvironmentFile=-%h/.config/akari.env
+ExecStart=%h/Projekte/akari/.venv/bin/akari app --no-browser
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

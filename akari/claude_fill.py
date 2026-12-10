@@ -9,13 +9,20 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from typing import Callable
 
 import anthropic
 import pymupdf
 
+from pathlib import Path
+
 from . import config as C
+from . import settings
 from .pdflayout import page_layout, page_png
 from .render import Appendix, Item, render
 
@@ -103,6 +110,9 @@ Wenn alles passt: all_ok = true, problems = [], items = [], appendix = [], notes
 Sonst: all_ok = false, problems kurz auflisten, und items + appendix VOLLSTÄNDIG neu angeben (die neue Liste ersetzt die alte komplett, auch unveränderte Einträge wieder aufnehmen); notes wie zuvor."""
 
 
+ASK_SYSTEM = """Du hilfst, die Unterrichtsdateien eines Berufsschülers (Fachinformatiker Systemintegration) ordentlich abzulegen. Antworte ausschließlich mit dem verlangten JSON. Titel und Themennamen sind kurz, sachlich und auf Deutsch (bei Englisch-Material dürfen sie englisch sein), ohne Lehrerkürzel, Versionsnummern, Klassen- oder Datumscodes."""
+
+
 class FillError(RuntimeError):
     pass
 
@@ -116,9 +126,12 @@ class FillResult:
     notes: str = ""
     problems: list[str] = field(default_factory=list)
     rounds: int = 0
+    backend: str = "api"
     usage: dict = field(default_factory=lambda: {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
 
     def cost_usd(self) -> float | None:
+        if self.backend != "api":
+            return None
         price = {"claude-opus-5-5": (4, 20), "claude-sonnet-5-5": (2, 10), "claude-haiku-5-5": (0.1, 0.5),
                  "claude-fable-5-2": (8, 40)}.get(C.MODEL)
         if not price:
@@ -137,27 +150,31 @@ def _dpi(n: int) -> int:
     return 110 if n <= 12 else 85 if n <= 30 else 65
 
 
-class Filler:
-    def __init__(self, log: Callable[[str], None] = print, client: anthropic.Anthropic | None = None):
-        self.log = log
-        self.client = client or anthropic.Anthropic()
+class ApiBackend:
+    """Claude API (Anthropic SDK) – wird nach Verbrauch über die Claude Console abgerechnet."""
+    name, label = "api", "Claude API"
 
-    def _call(self, messages: list, schema: dict, result: FillResult) -> tuple[dict, list]:
+    def __init__(self, client: anthropic.Anthropic | None = None):
+        self.client = client or anthropic.Anthropic()
+        self.messages: list = []
+        self.raw = None
+
+    def _call(self, schema: dict, result: FillResult, effort: str | None = None, system: str = "") -> dict:
         try:
             with self.client.beta.messages.stream(
                 model=C.MODEL,
                 max_tokens=64000,
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
-                system=SYSTEM,
+                system=system or SYSTEM,
                 thinking={"type": "adaptive"},
-                output_config={"effort": C.EFFORT, "format": {"type": "json_schema", "schema": schema}},
+                output_config={"effort": effort or C.EFFORT, "format": {"type": "json_schema", "schema": schema}},
                 cache_control={"type": "ephemeral"},
-                messages=messages,
+                messages=self.messages,
             ) as stream:
                 msg = stream.get_final_message()
         except anthropic.AuthenticationError as e:
-            raise FillError("Claude-API: Anmeldung fehlgeschlagen – ANTHROPIC_API_KEY prüfen") from e
+            raise FillError("Claude-API: Anmeldung fehlgeschlagen – `ant auth login` erneut ausführen oder API-Key prüfen") from e
         except anthropic.PermissionDeniedError as e:
             raise FillError(f"Claude-API: keine Berechtigung ({e.message})") from e
         except anthropic.RateLimitError as e:
@@ -188,7 +205,118 @@ class Filler:
             data = json.loads(text)
         except json.JSONDecodeError as e:
             raise FillError("Claude hat kein gültiges JSON geliefert") from e
-        return data, msg.content
+        self.raw = msg.content
+        return data
+
+    def plan(self, pages: list[tuple[str, bytes]], context: str, result: FillResult) -> dict:
+        content: list = []
+        for layout, png in pages:
+            content += [{"type": "text", "text": layout}, _img(png)]
+        content.append({"type": "text", "text": f"Datei: {context}\nFülle das Arbeitsblatt aus."})
+        self.messages = [{"role": "user", "content": content}]
+        return self._call(PLAN_SCHEMA, result)
+
+    def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
+        content: list = []
+        for label, png in pages:
+            content += [{"type": "text", "text": label}, _img(png)]
+        content.append({"type": "text", "text": prompt})
+        self.messages += [{"role": "assistant", "content": self.raw}, {"role": "user", "content": content}]
+        return self._call(REVIEW_SCHEMA, result)
+
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+        self.messages = [{"role": "user", "content": prompt}]
+        return self._call(schema, result, effort=effort, system=ASK_SYSTEM)
+
+    def close(self):
+        pass
+
+
+class AboBackend:
+    """Claude Code im Headless-Modus (`claude -p`) – nutzt das Claude-Abo, keine API-Kosten."""
+    name, label = "abo", "Claude-Abo (Claude Code)"
+    _STRIP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_BASE_URL")
+
+    def __init__(self):
+        exe = C.CLAUDE_BIN or shutil.which("claude")
+        if exe and not Path(exe).exists():
+            exe = None
+        if not exe:
+            raise FillError("Claude Code (`claude`) ist nicht installiert")
+        self.exe = exe
+        self.dir = Path(tempfile.mkdtemp(prefix="akari-cc-"))
+        self.session: str | None = None
+        self.round = 0
+
+    def _run(self, prompt: str, schema: dict, result: FillResult, tools: str = "Read", effort: str | None = None,
+             system: str = "") -> dict:
+        cmd = [self.exe, "-p", prompt, "--output-format", "json", "--json-schema", json.dumps(schema),
+               "--tools", tools, "--permission-mode", "dontAsk", "--strict-mcp-config",
+               "--model", C.ABO_MODEL, "--effort", effort or C.EFFORT, "--append-system-prompt", system or SYSTEM]
+        if tools:
+            cmd += ["--allowedTools", tools]
+        if self.session:
+            cmd += ["--resume", self.session]
+        # API-Zugangsdaten entfernen, damit Claude Code garantiert über das Abo läuft
+        env = {k: v for k, v in os.environ.items() if k not in self._STRIP}
+        try:
+            p = subprocess.run(cmd, cwd=self.dir, env=env, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired as e:
+            raise FillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
+        try:
+            d = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            raise FillError("Claude Code: " + ((p.stderr or p.stdout).strip()[:300] or f"Exit-Code {p.returncode}"))
+        if d.get("is_error") or d.get("subtype") != "success" or d.get("structured_output") is None:
+            raise FillError("Claude Code: " + str(d.get("result") or d.get("subtype") or "unbekannter Fehler")[:300])
+        self.session = d.get("session_id") or self.session
+        u = d.get("usage") or {}
+        result.usage["input"] += u.get("input_tokens", 0)
+        result.usage["output"] += u.get("output_tokens", 0)
+        result.usage["cache_read"] += u.get("cache_read_input_tokens", 0)
+        result.usage["cache_write"] += u.get("cache_creation_input_tokens", 0)
+        return d["structured_output"]
+
+    def plan(self, pages: list[tuple[str, bytes]], context: str, result: FillResult) -> dict:
+        names = []
+        for i, (layout, png) in enumerate(pages, 1):
+            (self.dir / f"layout_{i:02d}.txt").write_text(layout, encoding="utf-8")
+            (self.dir / f"seite_{i:02d}.png").write_bytes(png)
+            names.append(f"layout_{i:02d}.txt + seite_{i:02d}.png")
+        prompt = (f"Datei: {context} ({len(pages)} Seite(n)).\n"
+                  "Lies mit dem Read-Werkzeug für JEDE Seite die Layoutliste und das Rasterbild aus diesem Ordner: "
+                  + "; ".join(names) + ".\nFülle danach das Arbeitsblatt aus und antworte mit dem JSON gemäß Schema.")
+        return self._run(prompt, PLAN_SCHEMA, result)
+
+    def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
+        self.round += 1
+        names = []
+        for i, (label, png) in enumerate(pages, 1):
+            fn = f"pruefung{self.round}_{i:02d}.png"
+            (self.dir / fn).write_bytes(png)
+            names.append(f"{fn} = {label}")
+        intro = "Lies mit dem Read-Werkzeug die gerenderten Seiten: " + "; ".join(names) + ".\n"
+        return self._run(intro + prompt, REVIEW_SCHEMA, result)
+
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+        self.session = None
+        return self._run(prompt, schema, result, tools="", effort=effort, system=ASK_SYSTEM)
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Filler:
+    """Gemeinsamer Ablauf (Plan → Rendern → Prüfen) für beide Backends."""
+
+    def __init__(self, log: Callable[[str], None] = print, client: anthropic.Anthropic | None = None,
+                 backend: str | None = None):
+        self.log = log
+        self.client = client
+        self.order = ["api"] if client is not None else settings.backend_order(backend)
+
+    def _make(self, name: str):
+        return ApiBackend(self.client) if name == "api" else AboBackend()
 
     def fill(self, src: str, dst: str, context: str) -> FillResult:
         doc = pymupdf.open(src)
@@ -197,17 +325,33 @@ class Filler:
             raise FillError(f"{n} Seiten – zu lang für einen Durchgang (max. {MAX_PAGES})")
         dpi = _dpi(n)
         self.log(f"Analysiere {n} Seite(n) …")
-        content: list = []
-        for i in range(n):
-            content.append({"type": "text", "text": page_layout(doc[i])})
-            content.append(_img(page_png(doc, i, dpi)))
+        pages = [(page_layout(doc[i]), page_png(doc, i, dpi)) for i in range(n)]
         doc.close()
-        content.append({"type": "text", "text": f"Datei: {context}\nFülle das Arbeitsblatt aus."})
-        messages = [{"role": "user", "content": content}]
+        for k, name in enumerate(self.order):
+            backend = None
+            try:
+                backend = self._make(name)
+                return self._fill_with(backend, pages, n, dpi, src, dst, context)
+            except FillError as e:
+                if k + 1 < len(self.order):
+                    nxt = self._make_label(self.order[k + 1])
+                    self.log(f"{backend.label if backend else name} fehlgeschlagen ({e}) – versuche {nxt} …")
+                    continue
+                raise
+            finally:
+                if backend:
+                    backend.close()
+        raise FillError("kein Backend verfügbar")
 
-        result = FillResult(is_worksheet=False, reason="")
-        self.log(f"Claude ({C.MODEL}, effort {C.EFFORT}) erstellt die Antworten …")
-        data, raw = self._call(messages, PLAN_SCHEMA, result)
+    @staticmethod
+    def _make_label(name: str) -> str:
+        return ApiBackend.label if name == "api" else AboBackend.label
+
+    def _fill_with(self, backend, pages, n, dpi, src, dst, context) -> FillResult:
+        result = FillResult(is_worksheet=False, reason="", backend=backend.name)
+        model = C.MODEL if backend.name == "api" else C.ABO_MODEL
+        self.log(f"{backend.label} ({model}, effort {C.EFFORT}) erstellt die Antworten …")
+        data = backend.plan(pages, context, result)
         result.is_worksheet, result.reason, result.notes = data["is_worksheet"], data["reason"], data["notes"]
         if not result.is_worksheet:
             self.log(f"Kein Arbeitsblatt: {result.reason}")
@@ -218,19 +362,13 @@ class Filler:
         result.problems = render(src, dst, result.items, result.appendix)
 
         for rnd in range(1, C.VERIFY_ROUNDS + 1):
-            messages.append({"role": "assistant", "content": raw})
             filled = pymupdf.open(dst)
             idxs = sorted({it.page - 1 for it in result.items if 1 <= it.page <= n} | set(range(n, len(filled))))
-            review: list = []
-            for idx in idxs[:40]:
-                review.append({"type": "text", "text": f"Seite {idx + 1}" + (" (Lösungsblatt)" if idx >= n else "")})
-                review.append(_img(page_png(filled, idx, dpi)))
+            review = [(f"Seite {i + 1}" + (" (Lösungsblatt)" if i >= n else ""), page_png(filled, i, dpi)) for i in idxs[:40]]
             filled.close()
             probs = ("Der Renderer meldet: " + "; ".join(result.problems)) if result.problems else ""
-            review.append({"type": "text", "text": REVIEW_PROMPT.format(probs=probs)})
-            messages.append({"role": "user", "content": review})
             self.log(f"Prüfrunde {rnd}: Claude kontrolliert das Ergebnis …")
-            data, raw = self._call(messages, REVIEW_SCHEMA, result)
+            data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
             result.rounds = rnd
             if data["all_ok"]:
                 self.log("Prüfung bestanden.")
@@ -242,3 +380,23 @@ class Filler:
                 result.notes = data["notes"]
             result.problems = render(src, dst, result.items, result.appendix)
         return result
+
+
+def ask_json(prompt: str, schema: dict, log: Callable[[str], None] = print, effort: str = "medium",
+             backend: str | None = None, client: anthropic.Anthropic | None = None) -> dict:
+    """Reine Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen)."""
+    order = ["api"] if client is not None else settings.backend_order(backend)
+    for k, name in enumerate(order):
+        b = None
+        try:
+            b = ApiBackend(client) if name == "api" else AboBackend()
+            return b.ask(prompt, schema, effort, FillResult(is_worksheet=False, reason="", backend=name))
+        except FillError as e:
+            if k + 1 < len(order):
+                log(f"{name} fehlgeschlagen ({e}) – versuche {order[k + 1]} …")
+                continue
+            raise
+        finally:
+            if b:
+                b.close()
+    raise FillError("kein Backend verfügbar")

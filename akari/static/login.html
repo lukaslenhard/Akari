@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Akari – Anmelden</title>
+<link rel="icon" href="/logo.svg">
+<link rel="stylesheet" href="/theme.css">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.5 "Noto Sans", system-ui, sans-serif;
+    color: var(--text); background: radial-gradient(1200px 700px at 20% 10%, color-mix(in srgb, var(--ember) 10%, transparent), transparent 60%),
+    radial-gradient(900px 600px at 90% 90%, color-mix(in srgb, var(--rose) 7%, transparent), transparent 60%), var(--base); }
+  form { width: 340px; padding: 30px 28px 26px; display: grid; gap: 12px; border-radius: 14px; border: 1px solid var(--surface);
+    background: color-mix(in srgb, var(--mantle) calc(var(--glass) * 100%), transparent); backdrop-filter: blur(14px);
+    box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+  .brand img { width: 46px; height: 46px; filter: drop-shadow(0 0 12px color-mix(in srgb, var(--gold) 45%, transparent)); }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
+  .brand h1 small { color: var(--subtext); font-weight: 400; font-size: 15px; margin-left: 4px; }
+  .brand p { margin: 0; color: var(--subtext); font-size: 12.5px; }
+  label { display: grid; gap: 4px; font-size: 12px; color: var(--subtext); }
+  input { font: inherit; color: var(--text); padding: 9px 11px; border-radius: 8px; border: 1px solid var(--overlay);
+    background: color-mix(in srgb, var(--base) 70%, transparent); outline: none; }
+  input:focus { border-color: var(--ember); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ember) 20%, transparent); }
+  button { font: inherit; font-weight: 600; padding: 10px; border: 0; border-radius: 8px; cursor: pointer; margin-top: 4px;
+    background: var(--ember); color: var(--base); }
+  button:hover { filter: brightness(1.08); }
+  .err { color: var(--red); font-size: 12.5px; display: none; }
+  .hint { color: var(--subtext); font-size: 12px; }
+  [data-only] { display: none; }
+  body[data-mode="setup"] [data-only="setup"], body[data-mode="login"] [data-only="login"] { display: grid; }
+  body[data-mode="setup"] p[data-only="setup"], body[data-mode="login"] p[data-only="login"] { display: block; }
+</style>
+</head>
+<body data-mode="login">
+<form method="post" id="f">
+  <div class="brand"><img src="/logo.svg" alt=""><div><h1>Akari<small>灯</small></h1><p>Deine Schulablage – Claude sortiert und füllt aus</p></div></div>
+  <p class="hint" data-only="setup">Willkommen! Lege das erste Konto an. Es wird Admin und bekommt die vorhandene Ablage. Weitere Schüler legst du danach im Menü an.</p>
+  <label>Benutzername <input name="name" autocomplete="username" autofocus required></label>
+  <label data-only="setup">Anzeigename (optional) <input name="anzeigename" autocomplete="nickname"></label>
+  <label>Passwort <input type="password" name="passwort" autocomplete="current-password" required minlength="8"></label>
+  <div class="err" id="err"></div>
+  <button id="btn">Anmelden</button>
+</form>
+<script>
+  const setup = document.body.dataset.mode === "setup";
+  const f = document.getElementById("f");
+  f.action = setup ? "/setup" : "/login";
+  if (setup) { document.getElementById("btn").textContent = "Konto anlegen"; f.passwort.autocomplete = "new-password"; }
+  const q = new URLSearchParams(location.search), err = document.getElementById("err");
+  if (q.has("falsch")) { err.textContent = "Benutzername oder Passwort falsch."; err.style.display = "block"; }
+  if (q.get("fehler")) { err.textContent = q.get("fehler"); err.style.display = "block"; }
+</script>
+</body>
+</html>

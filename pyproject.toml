@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "schulablage"
+name = "akari"
 version = "0.1.0"
 description = "Berufsschuldateien verwalten und neue Arbeitsblätter automatisch mit Claude ausfüllen"
 requires-python = ">=3.11"
@@ -21,10 +21,10 @@ dependencies = [
 dev = ["pytest", "httpx"]
 
 [project.scripts]
-schulablage = "schulablage.cli:main"
+akari = "akari.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["schulablage*"]
+include = ["akari*"]
 
 [tool.setuptools.package-data]
-schulablage = ["static/*.html"]
+akari = ["static/*"]
