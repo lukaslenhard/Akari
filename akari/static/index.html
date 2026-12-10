@@ -86,6 +86,32 @@
   .s-fehler { color: var(--red); border-color: color-mix(in srgb, var(--red) 50%, transparent); }
   @keyframes glow { 50% { box-shadow: 0 0 10px color-mix(in srgb, var(--ember) 55%, transparent); } }
   .empty { color: var(--subtext); padding: 40px 0; text-align: center; }
+  /* ---------- Kacheln */
+  .vtoggle { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .vtoggle button { border: 0; background: none; padding: 4px 10px; cursor: pointer; color: var(--subtext); font-size: 12.5px; }
+  .vtoggle button + button { border-left: 1px solid var(--line); }
+  .vtoggle button.on { background: color-mix(in srgb, var(--ember) 16%, transparent); color: var(--gold); font-weight: 600; }
+  .topics.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 12px; align-items: start; }
+  .topics.tiles .topic { margin-bottom: 0; }
+  .topics.tiles .thead { flex-wrap: wrap; row-gap: 5px; }
+  .topics.tiles .thead .tt { white-space: normal; }
+  .ftiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; padding: 8px 0 2px; }
+  .tile { display: flex; flex-direction: column; gap: 5px; padding: 6px; border-radius: 10px; border: 1px solid var(--line); min-width: 0;
+    background: color-mix(in srgb, var(--base) 35%, transparent); cursor: pointer; transition: border-color .1s, transform .1s; }
+  .tile:hover { border-color: color-mix(in srgb, var(--ember) 55%, var(--line)); transform: translateY(-1px); }
+  .tile.active { border-color: var(--ember); background: color-mix(in srgb, var(--ember) 13%, transparent); }
+  .tile .pv { position: relative; aspect-ratio: 1 / 1.3; border-radius: 6px; overflow: hidden; display: grid; place-items: center; font-size: 30px;
+    background: color-mix(in srgb, var(--text) 6%, transparent); }
+  .tile .pv img { width: 100%; height: 100%; object-fit: cover; object-position: top; background: #fff; }
+  .tile .pv .rn { position: absolute; top: 4px; left: 4px; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding: 0 5px; border-radius: 6px;
+    color: var(--gold); background: color-mix(in srgb, var(--base) 82%, transparent); }
+  .tile .pv .done { position: absolute; top: 3px; right: 4px; font-size: 14px; }
+  .tile .pv .edit { position: absolute; bottom: 4px; right: 4px; opacity: 0; transition: opacity .1s; }
+  .tile:hover .pv .edit, .tile.active .pv .edit { opacity: 1; }
+  .tile .nm { font-size: 12.5px; line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .tile .meta { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tile .meta .art, .tile .meta .chip { font-size: 10.5px; padding: 0 6px; }
+  .tile .btn.primary { justify-content: center; }
   /* ---------- Viewer */
   aside#view { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; background: color-mix(in srgb, var(--base) 60%, transparent); }
   #view .bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
@@ -265,6 +291,7 @@ const ICON = { pdf: "📄", doc: "📝", docx: "📝", odt: "📝", rtf: "📝",
 let ARTEN = { arbeitsblatt: "Arbeitsblatt", skript: "Skript", material: "Material" };
 let ME = null, data = null, sel = localStorage.getItem("ak_sel"), search = "";
 let closed = new Set(JSON.parse(localStorage.getItem("ak_closed") || "[]"));
+let layout = localStorage.getItem("ak_layout") || "kacheln";
 let current = null, view = null, zoom = +(localStorage.getItem("ak_zoom") || 860), showSol = true;
 
 function el(tag, attrs = {}, ...kids) {
@@ -321,7 +348,13 @@ function renderList() {
   const inp = el("input", { type: "search", placeholder: "Suchen …", value: search, oninput: e => { search = e.target.value; renderList(); const i = $("#list input[type=search]"); i.focus(); i.setSelectionRange(search.length, search.length); } });
   const nFiles = f.themen.reduce((a, t) => a + t.dateien.length, 0);
   box.append(el("div", { class: "fachhead" }, el("h2", {}, f.name.replace(/_/g, " ")),
-    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`), el("span", { class: "spacer" }), inp));
+    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`), el("span", { class: "spacer" }),
+    el("div", { class: "vtoggle", role: "group", "aria-label": "Ansicht" },
+      ...[["kacheln", "▦ Kacheln"], ["liste", "☰ Liste"]].map(([k, label]) => el("button", { class: layout === k ? "on" : "", "aria-pressed": String(layout === k),
+        onclick: () => { layout = k; localStorage.setItem("ak_layout", k); renderList(); } }, label))),
+    inp));
+  const tiles = layout === "kacheln", grid = el("div", { class: "topics" + (tiles ? " tiles" : "") });
+  box.append(grid);
   let shown = 0;
   for (const t of f.themen) {
     const files = q ? t.dateien.filter(d => (d.name + " " + t.titel).toLowerCase().includes(q)) : t.dateien;
@@ -329,21 +362,42 @@ function renderList() {
     shown++;
     const isClosed = closed.has(t.rel) && !q;
     const cnt = Object.keys(ARTEN).map(a => [a, files.filter(d => d.art === a).length]).filter(x => x[1]);
-    box.append(el("div", { class: "topic" + (isClosed ? " closed" : "") },
+    grid.append(el("div", { class: "topic" + (isClosed ? " closed" : "") },
       el("div", { class: "thead", onclick: () => toggleTopic(t.rel) },
         el("span", { class: "nr" }, t.nr != null ? String(t.nr).padStart(2, "0") : "–"), el("span", { class: "tt" }, t.titel),
         t.lehrjahr ? el("span", { class: "lj" }, `${t.lehrjahr}. Lehrjahr`) : null, el("span", { class: "spacer" }),
         ...cnt.map(([a, n]) => el("span", { class: "art " + a }, `${n} ${n !== 1 ? { arbeitsblatt: "Arbeitsblätter", skript: "Skripte", material: "Material" }[a] : ARTEN[a]}`)),
         el("span", { class: "muted" }, isClosed ? "▸" : "▾")),
-      el("div", { class: "tbody" }, ...files.map(d => fileRow(d, t, f)))));
+      el("div", { class: "tbody" }, tiles ? el("div", { class: "ftiles" }, ...files.map(d => fileTile(d, t, f))) : files.map(d => fileRow(d, t, f)))));
   }
   if (!shown) box.append(el("div", { class: "empty" }, q ? "Nichts gefunden." : "Dieses Fach ist leer."));
   box.scrollTop = keep;
 }
+const canFill = d => d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status);
+function fileTile(d, t, f) {
+  const key = d.filled || d.rel, active = current && current.key === key;
+  const icon = d.typ === "ordner" ? "📁" : ICON[d.typ] || "📎";
+  const pv = el("div", { class: "pv" });
+  if (d.viewable || d.filled) {   // Vorschau der ersten Seite (zwischengespeichert)
+    const img = el("img", { loading: "lazy", alt: "", src: `/render?rel=${encodeURIComponent(d.filled || d.rel)}&p=0&w=300` });
+    img.onerror = () => img.replaceWith(icon);
+    pv.append(img);
+  } else pv.append(icon);
+  pv.append(d.nr != null ? el("span", { class: "rn" }, String(d.nr).padStart(2, "0")) : "",
+    d.filled ? el("span", { class: "done", title: "Ausgefüllt" }, "✅") : "",
+    el("button", { class: "btn xs edit", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"));
+  const showStatus = !d.filled && (d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status));
+  const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : "";
+  return el("div", { class: "tile" + (active ? " active" : ""), title: d.name + (note ? "\n" + note : ""), onclick: () => openFile(d) },
+    pv, el("div", { class: "nm" }, d.name),
+    el("div", { class: "meta" }, el("span", { class: "art " + d.art }, ARTEN[d.art]),
+      showStatus ? el("span", { class: "chip s-" + d.status }, STATUS[d.status] || d.status) : null),
+    canFill(d) ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null);
+}
 function fileRow(d, t, f) {
   const key = d.filled || d.rel, active = current && current.key === key;
   const acts = [];
-  const fillBtn = d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status)
+  const fillBtn = canFill(d)
     ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null;
   acts.push(el("button", { class: "btn xs", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"));
   const showStatus = d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status);
