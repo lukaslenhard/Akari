@@ -269,9 +269,11 @@
       <div id="clAboIdle"><button class="btn primary" id="clAboStart">Mit Claude anmelden</button> <button class="btn ghost danger" id="clAboForget" hidden>Abmelden</button></div>
       <div id="clAboFlow" hidden>
         <ol class="small">
-          <li><a id="clAboLink" target="_blank" rel="noopener">Bei claude.ai anmelden ↗</a> und den Zugriff erlauben.</li>
-          <li>Den angezeigten Code hier einfügen:</li>
+          <li><a id="clAboLink" target="_blank" rel="noopener">Bei claude.ai anmelden ↗</a> und auf <b>Authorize</b> klicken.</li>
+          <li>Es erscheint die Seite <b>„Authentication code – Paste this into Claude Code“</b>. Dort auf <b>Copy code</b> klicken.</li>
+          <li>Den Code <b>hier</b> einfügen – Akari gibt ihn an Claude Code weiter. (Nicht in ein Feld auf claude.ai.)</li>
         </ol>
+        <p class="muted small">Dieses Fenster dabei offen lassen. Der Code gilt nur für diese eine Anmeldung.</p>
         <div class="clrow"><input type="text" id="clAboCode" placeholder="Code von claude.ai" autocomplete="off" spellcheck="false"><button class="btn primary" id="clAboSend">Verbinden</button><button class="btn ghost" id="clAboCancel">Abbrechen</button></div>
       </div>
     </section>
