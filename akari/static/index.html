@@ -504,13 +504,45 @@ document.addEventListener("dragover", e => { if ([...(e.dataTransfer?.types || [
 document.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#overlay").classList.remove("show"); } });
 document.addEventListener("drop", e => { e.preventDefault(); dragDepth = 0; $("#overlay").classList.remove("show"); if (e.dataTransfer?.files.length) upload(e.dataTransfer.files); });
 
+// Cloudflare lässt höchstens 100 MB pro Anfrage durch → große Dateien in Stücken hochladen
+const CHUNK = 32 * 1024 * 1024;
+const uploadId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 async function upload(files) {
+  files = [...files];
   if (!files.length) return;
   $("#inbox").classList.add("show");
-  const fd = new FormData();
-  for (const f of files) fd.append("files", f);
-  $("#inboxInfo").replaceChildren(el("span", { class: "spin" }), ` lade ${files.length} Datei(en) hoch …`);
-  try { await api("/api/neu", { method: "POST", body: fd }); } catch (e) { toast("Fehler: " + e.message); }
+  const total = files.reduce((n, f) => n + f.size, 0);
+  let done = 0;
+  const info = name => $("#inboxInfo").replaceChildren(el("span", { class: "spin" }),
+    ` lade hoch: ${name} … ${total ? Math.floor(done / total * 100) : 100} %`);
+  try {
+    // kleine Dateien gebündelt (jede Anfrage unter CHUNK)
+    let batch = [], size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      const fd = new FormData(); for (const f of batch) fd.append("files", f);
+      info(batch.length === 1 ? batch[0].name : `${batch.length} Dateien`);
+      await api("/api/neu", { method: "POST", body: fd });
+      done += size; batch = []; size = 0;
+    };
+    for (const f of files.filter(f => f.size <= CHUNK)) {
+      if (size + f.size > CHUNK) await flush();
+      batch.push(f); size += f.size;
+    }
+    await flush();
+    // große Dateien Stück für Stück
+    for (const f of files.filter(f => f.size > CHUNK)) {
+      const id = uploadId(), n = Math.ceil(f.size / CHUNK);
+      for (let i = 0; i < n; i++) {
+        info(f.name);
+        const fd = new FormData();
+        fd.append("datei", f.slice(i * CHUNK, (i + 1) * CHUNK), f.name);
+        fd.append("id", id); fd.append("index", i); fd.append("total", n); fd.append("name", f.name);
+        await api("/api/neu/stueck", { method: "POST", body: fd });
+        done += Math.min(CHUNK, f.size - i * CHUNK);
+      }
+    }
+  } catch (e) { toast("Fehler: " + e.message); }
   $("#inboxInfo").textContent = "";
   loadInbox();
 }

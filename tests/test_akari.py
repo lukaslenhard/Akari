@@ -644,3 +644,54 @@ def test_login_bremse_und_secure_cookie(tmp_path, monkeypatch):
             th.fails[k] = [t - 16 * 60 for t in th.fails[k]]
         r = c.post("/login", data={"name": "lukas", "passwort": "akari-test-1"}, headers=a, follow_redirects=False)
         assert r.headers["location"] == "/"
+
+
+def test_upload_in_stuecken(root, monkeypatch):
+    import io
+    from akari import config as C, inbox, library as L
+    monkeypatch.setattr(inbox, "_suggest", lambda *a, **k: None)
+    data = os.urandom(3 * 1000 + 17)
+    parts = [data[0:1000], data[1000:2000], data[2000:]]
+    uid = "ab" * 16
+    with L.use_root(root):
+        assert inbox.add_chunk(uid, 0, 3, "gross.pdf", io.BytesIO(parts[0])) is None
+        # falsche Reihenfolge → abgebrochen
+        with pytest.raises(ValueError, match="unterbrochen"):
+            inbox.add_chunk(uid, 2, 3, "gross.pdf", io.BytesIO(parts[2]))
+        assert inbox.add_chunk(uid, 1, 3, "gross.pdf", io.BytesIO(parts[1])) is None
+        items = inbox.add_chunk(uid, 2, 3, "gross.pdf", io.BytesIO(parts[2]))
+        assert len(items) == 1 and items[0]["name"] == "gross.pdf"
+        d = inbox._dir() / items[0]["id"]
+        assert (d / "inhalt" / "gross.pdf").read_bytes() == data
+        assert not any(inbox._parts().iterdir())  # Stücke aufgeräumt
+        # Limit gilt für die ganze Datei, nicht pro Stück
+        monkeypatch.setattr(C, "MAX_UPLOAD_MB", 1)
+        mb = b"x" * (600 * 1024)
+        assert inbox.add_chunk("cd" * 16, 0, 2, "zu.pdf", io.BytesIO(mb)) is None
+        with pytest.raises(ValueError, match=r"zu groß \(max\. 1 MB\)"):
+            inbox.add_chunk("cd" * 16, 1, 2, "zu.pdf", io.BytesIO(mb))
+        assert not any(inbox._parts().iterdir())
+        for bad in ("../../etc", "XYZ", ""):
+            with pytest.raises(ValueError, match="Upload-ID"):
+                inbox.add_chunk(bad, 0, 1, "a.pdf", io.BytesIO(b"a"))
+        # mitten im Upload ohne Anfang → Fehler statt halber Datei
+        with pytest.raises(ValueError, match="unterbrochen"):
+            inbox.add_chunk("ef" * 16, 1, 2, "a.pdf", io.BytesIO(b"a"))
+
+
+def test_upload_in_stuecken_web(root, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import inbox
+    from akari.web import create_app
+    monkeypatch.setattr(inbox, "_suggest", lambda *a, **k: None)
+    with TestClient(create_app(watch=False)) as c:
+        c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
+        data = os.urandom(2500)
+        for i, (a, b) in enumerate([(0, 1000), (1000, 2000), (2000, 2500)]):
+            r = c.post("/api/neu/stueck", files={"datei": ("blatt.pdf", data[a:b])},
+                       data={"id": "0f" * 16, "index": i, "total": 3, "name": "blatt.pdf"})
+            assert r.status_code == 200, r.text
+            assert r.json()["fertig"] == (i == 2)
+        assert r.json()["items"][0]["name"] == "blatt.pdf"
+        r = c.post("/api/neu/stueck", files={"datei": ("x.pdf", b"x")}, data={"id": "nope", "index": 0, "total": 1, "name": "x.pdf"})
+        assert r.status_code == 400

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import shutil
 import threading
@@ -98,6 +99,65 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
         items.append(_register(nd, target, start))
     shutil.rmtree(d, ignore_errors=True)
     return items
+
+
+# ------------------------------------------------ Upload in Stücken (Cloudflare lässt nur 100 MB pro Anfrage durch)
+_UPLOAD_ID = re.compile(r"^[0-9a-f]{16,64}$")
+_chunk_lock = threading.Lock()
+STALE_UPLOAD = 24 * 3600
+
+
+def _parts() -> Path:
+    d = L.state_dir() / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def add_chunk(upload_id: str, index: int, total: int, filename: str, stream: BinaryIO,
+              fach: str | None = None, vorschlag_client=None) -> list[dict] | None:
+    """Ein Stück einer großen Datei anhängen. Nach dem letzten Stück wie `add` verarbeiten (liefert die Einträge)."""
+    if not _UPLOAD_ID.match(upload_id or ""):
+        raise ValueError("ungültige Upload-ID")
+    if not (0 <= index < total <= 100_000):
+        raise ValueError("ungültige Stücknummer")
+    name = Path(filename or "datei").name
+    limit = C.MAX_UPLOAD_MB * 1024 * 1024
+    d = _parts()
+    part, meta_f = d / f"{upload_id}.part", d / f"{upload_id}.json"
+    with _chunk_lock:
+        if index == 0:
+            now = time.time()
+            for old in d.iterdir():  # abgebrochene Uploads wegräumen
+                if now - old.stat().st_mtime > STALE_UPLOAD:
+                    old.unlink(missing_ok=True)
+            part.write_bytes(b"")
+            meta = {"next": 0, "name": name, "total": total}
+        else:
+            try:
+                meta = json.loads(meta_f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raise ValueError("Upload unterbrochen – bitte die Datei erneut hochladen")
+            if meta["next"] != index or meta["total"] != total or meta["name"] != name:
+                raise ValueError("Upload unterbrochen – bitte die Datei erneut hochladen")
+        size = part.stat().st_size
+        with open(part, "ab") as fh:
+            while chunk := stream.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    fh.close()
+                    part.unlink(missing_ok=True); meta_f.unlink(missing_ok=True)
+                    raise ValueError(f"{name} ist zu groß (max. {C.mb_text(C.MAX_UPLOAD_MB)})")
+                fh.write(chunk)
+        meta["next"] = index + 1
+        meta_f.write_text(json.dumps(meta), encoding="utf-8")
+        if index < total - 1:
+            return None
+        meta_f.unlink(missing_ok=True)
+    try:
+        with open(part, "rb") as fh:
+            return add(name, fh, fach=fach, vorschlag_client=vorschlag_client)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _suggest(root: Path, d: Path, fach: str | None, client):

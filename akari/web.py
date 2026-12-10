@@ -417,6 +417,15 @@ def create_app(watch: bool = False) -> FastAPI:
                 raise HTTPException(400, str(e))
         return {"items": out}
 
+    @app.post("/api/neu/stueck")
+    def api_neu_stueck(datei: UploadFile = File(...), id: str = Form(...), index: int = Form(...), total: int = Form(...),
+                       name: str = Form(...), fach: str = Form("")):
+        try:
+            out = inbox.add_chunk(id, index, total, name, datei.file, fach=fach.strip() or None)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"items": out or [], "fertig": out is not None}
+
     @app.get("/api/neu")
     def api_neu_list():
         return inbox.listing()
