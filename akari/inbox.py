@@ -14,10 +14,20 @@ from typing import BinaryIO
 
 from . import config as C
 from . import library as L
-from .organize import ablegen, vorschlagen, ziel
+from .organize import ablegen, vorschlagen, vorschlagen_gruppe, ziel
 
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="akari-vorschlag")
 _lock = threading.RLock()
+
+# Ordner mit diesen Dateien sind Software-Projekte und bleiben beim Entpacken zusammen
+PROJECT_FILES = {"package.json", "pom.xml", "build.gradle", "build.gradle.kts", "cmakelists.txt", "makefile", "cargo.toml",
+                 "pyproject.toml", "setup.py", "go.mod", "composer.json", "gemfile", ".git"}
+PROJECT_SUFFIXES = {".sln", ".csproj", ".vcxproj", ".xcodeproj", ".iml"}
+JUNK = {"thumbs.db", "desktop.ini"}
+GROUP_MAX = 20    # Dateien pro Claude-Anfrage
+GROUP_DEPTH = 2   # ZIP-Ordner bis zu dieser Tiefe (≈ Fach/Thema) gemeinsam einordnen
+
+_auto_log: dict[str, list[dict]] = {}  # Ablage → automatisch einsortierte Dateien (für die Oberfläche)
 
 
 def _dir() -> Path:
@@ -50,17 +60,43 @@ def _new_item(name: str) -> Path:
     return d
 
 
-def _register(d: Path, path: Path, vorschlag_fn) -> dict:
+def _register(d: Path, path: Path, vorschlag_fn=None, **extra) -> dict:
     meta = {"id": d.name, "name": path.name, "datei": path.name, "ordner": path.is_dir(),
             "status": "analysiert", "vorschlag": None, "fehler": None, "erstellt": time.strftime("%H:%M:%S"),
             "viewable": path.is_file() and path.suffix.lower() in L.VIEWABLE,
-            "fillable": path.is_file() and path.suffix.lower() in C.FILLABLE | C.CONVERTIBLE}
+            "fillable": path.is_file() and path.suffix.lower() in C.FILLABLE | C.CONVERTIBLE} | extra
     _write(d, meta)
-    vorschlag_fn(d)
+    if vorschlag_fn:
+        vorschlag_fn(d)
     return meta
 
 
-def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_client=None) -> list[dict]:
+def _is_project(d: Path) -> bool:
+    return any(e.name.lower() in PROJECT_FILES or e.suffix.lower() in PROJECT_SUFFIXES for e in d.iterdir())
+
+
+def _zip_units(out: Path) -> list[Path]:
+    """Was aus einem ZIP einzeln eingeordnet wird: jede Datei – außer Software-Projekte, die bleiben als Ordner zusammen."""
+    if _is_project(out):
+        return [out]
+    units: list[Path] = []
+
+    def walk(d: Path):
+        for e in sorted(d.iterdir(), key=lambda x: x.name.lower()):
+            if e.name.startswith(".") or e.name.lower() in JUNK:
+                continue
+            if e.is_dir():
+                if _is_project(e):
+                    units.append(e)
+                else:
+                    walk(e)
+            else:
+                units.append(e)
+    walk(out)
+    return units
+
+
+def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_client=None, auto: bool = False) -> list[dict]:
     """Datei speichern; ZIPs werden entpackt (jede Datei bzw. ein Software-Bündel ein Eintrag)."""
     name = Path(filename or "datei").name
     if not name or name.startswith("."):
@@ -82,22 +118,32 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
         _pool.submit(_suggest, root, item_dir, fach, vorschlag_client)
 
     if dest.suffix.lower() not in C.ARCHIVES:
-        return [_register(d, dest, start)]
-    # ZIP: entpacken, Inhalt einzeln anbieten
+        return [_register(d, dest, start, auto=auto)]
+    # ZIP: entpacken; jede Datei einzeln einordnen, Ordner für Ordner vorschlagen lassen
     try:
         out = L.extract_zip(dest, d / "entpackt")
     except ValueError:
         shutil.rmtree(d, ignore_errors=True)
         raise
-    items = []
-    files = [f for f in sorted(out.rglob("*")) if f.is_file()]
-    groups = [out] if not L._only_docs(out) else files
-    for src in groups:
+    units = _zip_units(out)
+    if units == [out]:  # ganzes ZIP ist ein Software-Projekt
+        nd = _new_item(name)
+        target = nd / "inhalt" / Path(name).stem
+        shutil.move(str(out), target)
+        item = _register(nd, target, start, auto=auto)
+        shutil.rmtree(d, ignore_errors=True)
+        return [item]
+    items, groups = [], {}
+    for src in units:
+        rel = src.relative_to(out)
+        ordner = "/".join(rel.parent.parts[:GROUP_DEPTH])  # tiefere Unterordner zählen zum selben Thema
         nd = _new_item(src.name)
-        target = nd / "inhalt" / (Path(name).stem if src == out else src.name)
+        target = nd / "inhalt" / src.name
         shutil.move(str(src), target)
-        items.append(_register(nd, target, start))
+        items.append(_register(nd, target, auto=auto, herkunft=rel.as_posix()))
+        groups.setdefault(ordner, []).append(nd)
     shutil.rmtree(d, ignore_errors=True)
+    _pool.submit(_suggest_zip, root, list(groups.items()), fach, vorschlag_client)
     return items
 
 
@@ -114,7 +160,7 @@ def _parts() -> Path:
 
 
 def add_chunk(upload_id: str, index: int, total: int, filename: str, stream: BinaryIO,
-              fach: str | None = None, vorschlag_client=None) -> list[dict] | None:
+              fach: str | None = None, vorschlag_client=None, auto: bool = False) -> list[dict] | None:
     """Ein Stück einer großen Datei anhängen. Nach dem letzten Stück wie `add` verarbeiten (liefert die Einträge)."""
     if not _UPLOAD_ID.match(upload_id or ""):
         raise ValueError("ungültige Upload-ID")
@@ -155,9 +201,35 @@ def add_chunk(upload_id: str, index: int, total: int, filename: str, stream: Bin
         meta_f.unlink(missing_ok=True)
     try:
         with open(part, "rb") as fh:
-            return add(name, fh, fach=fach, vorschlag_client=vorschlag_client)
+            return add(name, fh, fach=fach, vorschlag_client=vorschlag_client, auto=auto)
     finally:
         part.unlink(missing_ok=True)
+
+
+def _fallback(meta: dict, fach: str | None) -> dict:
+    return {"fach": fach or "", "thema": "", "thema_neu": True, "art": "arbeitsblatt",
+            "titel": Path(meta["name"]).stem.replace("_", " "), "begruendung": ""}
+
+
+def _apply(root: Path, d: Path, meta: dict, v: dict | None, fach: str | None, fehler: str | None = None):
+    """Vorschlag speichern; bei automatischem Einsortieren direkt ablegen."""
+    if not (d / "meta.json").exists():  # inzwischen verworfen
+        return
+    if v and meta.get("auto"):
+        # Ablegen und Protokoll zusammen, damit die Oberfläche nie einen Zwischenstand sieht
+        with _lock:
+            try:
+                res = commit(d.name, v, ausfuellen=False, worker=None)
+                _auto_log.setdefault(str(root), []).append({"name": meta["name"], "rel": res["rel"]})
+                return
+            except Exception as e:
+                fehler = f"Automatisch einsortieren fehlgeschlagen: {e}"
+        meta.update(status="fehler", fehler=fehler, vorschlag=v)
+    elif v:
+        meta.update(status="bereit", vorschlag=v, fehler=None)
+    else:
+        meta.update(status="fehler", fehler=fehler or "Claude hat keinen Vorschlag geliefert", vorschlag=_fallback(meta, fach))
+    _write(d, meta)
 
 
 def _suggest(root: Path, d: Path, fach: str | None, client):
@@ -165,17 +237,47 @@ def _suggest(root: Path, d: Path, fach: str | None, client):
         meta = _meta(d)
         p = d / "inhalt" / meta["datei"]
         try:
-            v = vorschlagen(p, log=lambda m: None, fach_fest=fach or None, name=meta["name"], client=client)
-            meta.update(status="bereit", vorschlag=v)
+            v, err = vorschlagen(p, log=lambda m: None, fach_fest=fach or None, name=meta["name"], client=client), None
         except Exception as e:
-            meta.update(status="fehler", fehler=str(e),
-                        vorschlag={"fach": fach or "", "thema": "", "thema_neu": True, "art": "arbeitsblatt",
-                                   "titel": Path(meta["name"]).stem.replace("_", " "), "begruendung": ""})
-        if (d / "meta.json").exists():
-            _write(d, meta)
+            v, err = None, str(e)
+        _apply(root, d, meta, v, fach, err)
+
+
+def _suggest_zip(root: Path, groups: list[tuple[str, list[Path]]], fach: str | None, client):
+    """Ordner für Ordner; frühere Entscheidungen gehen als Kontext mit, damit Fächer und Themen einheitlich bleiben."""
+    with L.use_root(root):
+        bisher: list[str] = []
+        for ordner, dirs in groups:
+            for k in range(0, len(dirs), GROUP_MAX):
+                chunk = [d for d in dirs[k:k + GROUP_MAX] if (d / "meta.json").exists()]
+                if not chunk:
+                    continue
+                metas = [_meta(d) for d in chunk]
+                # Anzeigename mit Unterordnern unterhalb der Gruppe (z. B. „DQL/SQL5_Group By/Aufgaben.pdf“)
+                files = [(d / "inhalt" / m["datei"], m.get("herkunft", m["name"]).removeprefix(ordner).lstrip("/"))
+                         for d, m in zip(chunk, metas)]
+                try:
+                    vs, err = vorschlagen_gruppe(files, ordner, bisher, fach_fest=fach, log=lambda m: None, client=client), None
+                except Exception as e:
+                    vs, err = [None] * len(chunk), str(e)
+                for d, m, v in zip(chunk, metas, vs):
+                    _apply(root, d, m, v, fach, err)
+                for v in {(v["fach"], v["thema"]) for v in vs if v}:
+                    bisher.append(f"Ordner „{ordner or '(oberste Ebene)'}“ → Fach „{v[0]}“, Thema „{v[1]}“")
+
+
+def auto_log() -> list[dict]:
+    """Seit dem letzten Abruf automatisch einsortierte Dateien dieser Ablage (und vergessen)."""
+    with _lock:
+        return _auto_log.pop(str(L.root()), [])
 
 
 def listing() -> list[dict]:
+    with _lock:  # nicht mitten in ein automatisches Ablegen hinein lesen
+        return _listing()
+
+
+def _listing() -> list[dict]:
     if not _dir().is_dir():
         return []
     out = []

@@ -695,3 +695,107 @@ def test_upload_in_stuecken_web(root, monkeypatch):
         assert r.json()["items"][0]["name"] == "blatt.pdf"
         r = c.post("/api/neu/stueck", files={"datei": ("x.pdf", b"x")}, data={"id": "nope", "index": 0, "total": 1, "name": "x.pdf"})
         assert r.status_code == 400
+
+
+def _schul_zip(root) -> bytes:
+    """Nachbau eines Schulordner-Exports: Vorlagen/<Fach>/<Thema>/…, Software, leerer Ordner, Projekt."""
+    import io
+    src = root / "tmp.pdf"; make_sheet(src, "Aufgabe 1: Erkläre WLAN")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.write(src, "Vorlagen/EN/Letter writing AB.pdf")
+        z.write(src, "Vorlagen/EN/Trade Fairs.pdf")
+        z.write(src, "Vorlagen/LF9_ITS/02_WLAN/ITS11_LF9_LS2_WLAN_Sz.pdf")
+        z.writestr("Vorlagen/LF9_ITS/02_WLAN/Packet_Tracer_setup.exe", b"MZ\x90\x00binary")
+        z.writestr("Vorlagen/LF9_ITS/02_WLAN/Wlan_Accesspoint_01.pkt", b"\x00pkt")
+        z.writestr("Vorlagen/LF9_ITS/02_WLAN/Thumbs.db", b"junk")
+        z.writestr("Vorlagen/Deutsch/KI_Prompten/", b"")
+        z.writestr("Vorlagen/LF9_ITS/Webprojekt/package.json", b"{}")
+        z.writestr("Vorlagen/LF9_ITS/Webprojekt/src/index.js", b"console.log(1)")
+    src.unlink()
+    return buf.getvalue()
+
+
+def _gruppe(*eintraege):
+    return {"dateien": [dict(vs(**kw), nr=i) for i, kw in enumerate(eintraege, 1)]}
+
+
+def _warte_inbox(timeout=10):
+    from akari import inbox
+    end = time.time() + timeout
+    while time.time() < end:
+        if not any(i["status"] == "analysiert" for i in inbox.listing()):
+            return inbox.listing()
+        time.sleep(0.05)
+    raise AssertionError("Vorschläge nicht fertig")
+
+
+def test_zip_automatisch_einsortieren(root):
+    import io
+    from akari import inbox
+    client = FakeClient(
+        # 1. Anfrage: Ordner EN
+        _gruppe(dict(fach="Englisch", thema="Business Letters", neu=True, art="arbeitsblatt", titel="Letter writing"),
+                dict(fach="Englisch", thema="Business Letters", neu=True, art="skript", titel="Trade Fairs")),
+        # 2. Anfrage: Ordner LF9_ITS/02_WLAN
+        _gruppe(dict(fach="ITS", thema="WLAN", neu=True, art="arbeitsblatt", titel="LS2 WLAN Erweiterung"),
+                dict(fach="ITS", thema="WLAN", neu=True, art="material", titel="Packet Tracer Setup"),
+                dict(fach="ITS", thema="WLAN", neu=True, art="material", titel="Accesspoint Simulation")),
+        # 3. Anfrage: Ordner LF9_ITS (enthält das Projekt als eine Einheit)
+        _gruppe(dict(fach="ITS", thema="Webprojekt", neu=True, art="material", titel="Webprojekt")))
+    with L.use_root(root):
+        items = inbox.add("download.zip", io.BytesIO(_schul_zip(root)), vorschlag_client=client, auto=True)
+        # jede Datei einzeln, Projekt zusammen, Thumbs.db und leere Ordner nicht
+        assert sorted(i["herkunft"] for i in items) == [
+            "EN/Letter writing AB.pdf", "EN/Trade Fairs.pdf", "LF9_ITS/02_WLAN/ITS11_LF9_LS2_WLAN_Sz.pdf",
+            "LF9_ITS/02_WLAN/Packet_Tracer_setup.exe", "LF9_ITS/02_WLAN/Wlan_Accesspoint_01.pkt", "LF9_ITS/Webprojekt"]
+        rest = _warte_inbox(); assert rest == [], [(i["name"], i["fehler"]) for i in rest]
+        log = inbox.auto_log()
+        assert len(log) == 6 and inbox.auto_log() == []
+    # eine Anfrage pro Ordner; Ordnerpfad und frühere Entscheidungen gehen mit
+    assert len(client.requests) == 3
+    prompts = [str(r["messages"][0]["content"]) for r in client.requests]
+    assert "„EN“" in prompts[0] and "„LF9_ITS/02_WLAN“" in prompts[1] and "„LF9_ITS“" in prompts[2]
+    assert "Ordner „EN“ → Fach „Englisch“, Thema „Business Letters“" in prompts[1]
+    assert "Ordner „LF9_ITS/02_WLAN“ → Fach „ITS“, Thema" in prompts[2]
+    files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and ".akari" not in p.parts)
+    assert "Englisch/01_Business_Letters/01_Letter_writing.pdf" in files
+    assert any(f.startswith("ITS/02_WLAN/") and f.endswith(".exe") for f in files)
+    assert any(f.startswith("ITS/02_WLAN/") and f.endswith(".pkt") for f in files)
+    assert any(f.startswith("ITS/") and f.endswith("index.js") for f in files)  # Projekt als Ordner abgelegt
+
+
+def test_zip_ohne_automatik_und_fehlende_antwort(root):
+    import io
+    from akari import inbox
+    client = FakeClient(
+        _gruppe(dict(fach="Englisch", thema="Letters", neu=True, art="skript", titel="Letter")),  # 2. Datei fehlt
+        _gruppe(*[dict(fach="ITS", thema="WLAN", neu=True, art="material", titel=f"T{i}") for i in range(3)]),
+        _gruppe(dict(fach="ITS", thema="Webprojekt", neu=True, art="material", titel="Webprojekt")))
+    with L.use_root(root):
+        inbox.add("download.zip", io.BytesIO(_schul_zip(root)), vorschlag_client=client, auto=False)
+        items = _warte_inbox()
+        st = sorted(i["status"] for i in items)
+        assert st == ["bereit"] * 5 + ["fehler"]  # nichts abgelegt, eine Datei ohne Vorschlag
+        assert inbox.auto_log() == []
+        assert not (root / "Englisch").exists()
+
+
+def test_zip_tiefe_unterordner_eine_gruppe(root):
+    import io
+    from akari import inbox
+    src = root / "tmp.pdf"; make_sheet(src, "SQL")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n in ("EN/e.pdf", "LF8/02_sql/a.pdf", "LF8/02_sql/DQL/b.pdf", "LF8/02_sql/DQL/SQL5_Group By/c.pdf",
+                  "LF8/02_sql/DQL/old/d.pdf"):
+            z.write(src, n)
+    src.unlink()
+    client = FakeClient(_gruppe(dict(fach="Englisch", thema="Letters", neu=True, art="skript", titel="E")),
+                        _gruppe(*[dict(fach="ITS", thema="SQL", neu=True, art="skript", titel=f"T{i}") for i in range(4)]))
+    with L.use_root(root):
+        inbox.add("sql.zip", io.BytesIO(buf.getvalue()), vorschlag_client=client)
+        assert [i["status"] for i in _warte_inbox()] == ["bereit"] * 5
+    assert len(client.requests) == 2  # EN + alles unter LF8/02_sql in einer Anfrage
+    prompt = str(client.requests[1]["messages"][0]["content"])
+    assert "„LF8/02_sql“" in prompt and "„DQL/SQL5_Group By/c.pdf“" in prompt and "„DQL/old/d.pdf“" in prompt

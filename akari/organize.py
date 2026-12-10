@@ -148,11 +148,73 @@ Datei: „{name or p.name}“ ({'Ordner' if p.is_dir() else p.suffix.lower() or 
 Inhalt (Anfang): {snippet(p) or '(kein Text)'}"""
     log("Claude schlägt Fach, Thema und Art vor …")
     d = ask_json(prompt, VORSCHLAG_SCHEMA, log=log, client=client)
+    return _vorschlag(d, fach, thema_fest)
+
+
+def _vorschlag(d: dict, fach=None, thema_fest: str | None = None) -> dict:
+    """Claudes Antwort mit vorhandenen Fächern/Themen abgleichen."""
     f = fach or match_fach(d["fach"])
     t = match_topic(f, thema_fest or d["thema"]) if f else None
     return {"fach": f.name if f else clean(d["fach"], 40), "fach_neu": f is None,
             "thema": t.name if t else display(d["thema"]), "thema_neu": t is None,
             "art": d["art"], "titel": titel(d["titel"]), "begruendung": d["begruendung"]}
+
+
+GRUPPE_SCHEMA = {
+    "type": "object",
+    "properties": {"dateien": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"nr": {"type": "integer"}} | VORSCHLAG_SCHEMA["properties"],
+        "required": ["nr"] + VORSCHLAG_SCHEMA["required"],
+        "additionalProperties": False}}},
+    "required": ["dateien"],
+    "additionalProperties": False,
+}
+
+
+def vorschlagen_gruppe(dateien: list[tuple[Path, str]], ordner: str, bisher: list[str] | None = None,
+                       fach_fest: str | None = None, log: Callable[[str], None] = print, client=None) -> list[dict]:
+    """Ein Ordner aus einem ZIP auf einmal: Claude schlägt für jede Datei Fach, Thema, Art und Titel vor.
+    `dateien` = [(Pfad, Anzeigename)], `ordner` = Ordnerpfad im ZIP, `bisher` = Entscheidungen zu früheren Ordnern."""
+    fach = match_fach(fach_fest) if fach_fest else None
+    if fach:
+        kontext = f"Das Fach steht fest: „{fach.name}“ – gib es unverändert zurück.\nVorhandene Themen:\n{fach_overview(fach)}"
+    else:
+        liste = [f"- {f.name}: " + (", ".join(t.name for t in L.topics(f)) or "(noch keine Themen)") for f in L.faecher()]
+        kontext = ("Vorhandene Fächer (Namen exakt übernehmen, wenn eins passt). Ein neues Fach nur, wenn wirklich keins passt "
+                   "(dann kurzer üblicher Fachname bzw. Kürzel):\n" + ("\n".join(liste) or "(noch keine Fächer)"))
+    if bisher:
+        kontext += ("\nSo wurden andere Ordner aus demselben Upload eingeordnet – bleib dabei konsistent "
+                    "(gleiches Fach → exakt gleicher Fachname):\n" + "\n".join(f"- {b}" for b in bisher[-40:]))
+    liste = "\n\n".join(f"[{i}] „{name}“ ({p.suffix.lower() or 'ohne Endung'})\nInhalt (Anfang): {snippet(p, 500) or '(kein Text)'}"
+                         for i, (p, name) in enumerate(dateien, 1))
+    prompt = f"""Ordne mehrere Dateien aus einem hochgeladenen ZIP in die Schulablage ein.
+Schema: <Fach>/NN_Thema/NN_Titel – ein Thema ist eine Unterrichtseinheit; alle Dateien eines Themas liegen zusammen.
+
+{ART_TEXT}
+
+{kontext}
+
+Die Dateien lagen im ZIP im Ordner „{ordner or '(oberste Ebene)'}“. Der Ordnerpfad ist ein starker Hinweis: Der oberste Ordner \
+entspricht meist dem Fach, der Unterordner dem Thema. Übernimm deren Bedeutung, aber räume die Namen auf (ohne Nummern, \
+Unterstriche, Lehrerkürzel, Schuljahr). Dateien aus demselben Ordner gehören normalerweise zum selben Thema. \
+Steht vor einem Dateinamen ein Unterordner (z. B. „DQL/SQL5_Group By/Aufgaben.pdf“), ist er ein Hinweis auf das Thema \
+oder den Titel; ein Ordner „old“ o. Ä. enthält ältere Fassungen.
+Thema: Passt ein vorhandenes Thema, nimm es exakt (thema_ist_neu = false); sonst kurzer neuer Name ohne Nummer (thema_ist_neu = true).
+Titel: 2–6 Wörter zum Inhalt, ohne Nummer, Dateiendung, Lehrerkürzel, Version und Datum. Kennungen wie „LS03“ oder „Teil 2“ behalten.
+Begründung: ein kurzer Satz auf Deutsch.
+Gib für JEDE Datei genau einen Eintrag mit ihrer Nummer zurück.
+
+Dateien:
+{liste}"""
+    log(f"Claude ordnet {len(dateien)} Datei(en) aus „{ordner or 'ZIP'}“ ein …")
+    d = ask_json(prompt, GRUPPE_SCHEMA, log=log, client=client)
+    by_nr = {e["nr"]: e for e in d["dateien"]}
+    out = []
+    for i, (p, name) in enumerate(dateien, 1):
+        e = by_nr.get(i)
+        out.append(_vorschlag(e, fach) if e else None)
+    return out
 
 
 def _fach_dir(name: str) -> Path:

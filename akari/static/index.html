@@ -166,6 +166,8 @@
   .clrow { display: flex; gap: 8px; align-items: center; } .clrow input { flex: 1; min-width: 0; }
   .cl ol { margin: 6px 0 10px; padding-left: 20px; } .cl a { color: var(--gold); }
   .chip.ok { color: var(--sage); border-color: var(--sage); }
+  .autosort { display: flex; gap: 8px; align-items: center; margin: 10px 2px 4px; color: var(--subtext); }
+  .autosort b { color: var(--text); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -216,6 +218,7 @@
   <div class="wb">
     <div class="dropzone" id="dz">Dateien hierher ziehen oder <u>auswählen</u> – PDF, Word/LibreOffice, Bilder, ZIP. Claude schlägt Fach, Thema und Art vor; du kannst alles ändern.</div>
     <input type="file" id="files" multiple hidden>
+    <label class="small autosort"><input type="checkbox" id="autoSort"> <b>Automatisch einsortieren</b> – Claudes Vorschlag direkt übernehmen (ZIPs Ordner für Ordner). Was nicht klappt, bleibt hier zur Kontrolle.</label>
     <div id="cards"></div>
   </div>
   <div class="wf">
@@ -504,6 +507,22 @@ document.addEventListener("dragover", e => { if ([...(e.dataTransfer?.types || [
 document.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#overlay").classList.remove("show"); } });
 document.addEventListener("drop", e => { e.preventDefault(); dragDepth = 0; $("#overlay").classList.remove("show"); if (e.dataTransfer?.files.length) upload(e.dataTransfer.files); });
 
+// Automatisch einsortieren (Einstellung bleibt im Browser gespeichert, Standard: an)
+$("#autoSort").checked = localStorage.getItem("ak_auto") !== "0";
+$("#autoSort").onchange = e => localStorage.setItem("ak_auto", e.target.checked ? "1" : "0");
+let autoDone = 0, autoRunning = false;
+async function pollAuto() {
+  const r = await api("/api/neu/log").catch(() => ({ einsortiert: [] }));
+  if (r.einsortiert.length) { autoDone += r.einsortiert.length; loadTree().catch(() => {}); }
+  const pending = items.filter(i => i.status === "analysiert").length;
+  if (autoRunning) {
+    $("#inboxInfo").replaceChildren(...(pending ? [el("span", { class: "spin" }), " "] : []),
+      `✓ ${autoDone} Datei(en) automatisch einsortiert` + (pending ? ` · ${pending} in Arbeit …` : ""));
+    if (!pending) { autoRunning = false; toast(`${autoDone} Datei(en) automatisch einsortiert`);
+      if (!items.length) setTimeout(() => $("#inbox").classList.remove("show"), 1500); }
+  }
+}
+
 // Cloudflare lässt höchstens 100 MB pro Anfrage durch → große Dateien in Stücken hochladen
 const CHUNK = 32 * 1024 * 1024;
 const uploadId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
@@ -512,6 +531,8 @@ async function upload(files) {
   if (!files.length) return;
   $("#inbox").classList.add("show");
   const total = files.reduce((n, f) => n + f.size, 0);
+  const auto = $("#autoSort").checked;
+  if (auto && !autoRunning) { autoRunning = true; autoDone = 0; }
   let done = 0;
   const info = name => $("#inboxInfo").replaceChildren(el("span", { class: "spin" }),
     ` lade hoch: ${name} … ${total ? Math.floor(done / total * 100) : 100} %`);
@@ -521,6 +542,7 @@ async function upload(files) {
     const flush = async () => {
       if (!batch.length) return;
       const fd = new FormData(); for (const f of batch) fd.append("files", f);
+      if (auto) fd.append("auto", "true");
       info(batch.length === 1 ? batch[0].name : `${batch.length} Dateien`);
       await api("/api/neu", { method: "POST", body: fd });
       done += size; batch = []; size = 0;
@@ -538,11 +560,12 @@ async function upload(files) {
         const fd = new FormData();
         fd.append("datei", f.slice(i * CHUNK, (i + 1) * CHUNK), f.name);
         fd.append("id", id); fd.append("index", i); fd.append("total", n); fd.append("name", f.name);
+        if (auto) fd.append("auto", "true");
         await api("/api/neu/stueck", { method: "POST", body: fd });
         done += Math.min(CHUNK, f.size - i * CHUNK);
       }
     }
-  } catch (e) { toast("Fehler: " + e.message); }
+  } catch (e) { toast("Fehler: " + e.message); autoRunning = false; }
   $("#inboxInfo").textContent = "";
   loadInbox();
 }
@@ -553,6 +576,7 @@ async function loadInbox() {
   clearTimeout(pollH);
   if (items.some(i => i.status === "analysiert")) pollH = setTimeout(loadInbox, 1500);
   updateAddBadge();
+  if (autoRunning) pollAuto();
 }
 function updateAddBadge() { $("#addBtn").textContent = items.length ? `＋ Dateien (${items.length})` : "＋ Dateien"; }
 function renderCards() {
