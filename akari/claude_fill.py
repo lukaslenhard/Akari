@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import anthropic
+import httpx
 import pymupdf
 
 from pathlib import Path
@@ -117,6 +118,21 @@ class FillError(RuntimeError):
     pass
 
 
+class RetryableFillError(FillError):
+    """Vorübergehend: keine Verbindung, Server überlastet, Rate-Limit – später automatisch erneut versuchen."""
+
+
+# Meldungen von Claude Code, die auf Netz-/Serverprobleme hindeuten
+_NET_HINTS = ("connection error", "unable to connect", "network", "fetch failed", "econnrefused", "econnreset",
+              "enotfound", "eai_again", "etimedout", "socket hang up", "timed out", "timeout", "overloaded",
+              "api error: 5", "internal server error", "service unavailable", "bad gateway")
+
+
+def _net_problem(msg: str) -> bool:
+    m = msg.lower()
+    return any(h in m for h in _NET_HINTS) and "usage limit" not in m
+
+
 @dataclass
 class FillResult:
     is_worksheet: bool
@@ -126,6 +142,7 @@ class FillResult:
     notes: str = ""
     problems: list[str] = field(default_factory=list)
     rounds: int = 0
+    unverified: str = ""  # Grund, falls eine Prüfrunde abgebrochen ist (Ergebnis trotzdem gespeichert)
     backend: str = "api"
     usage: dict = field(default_factory=lambda: {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
 
@@ -178,13 +195,14 @@ class ApiBackend:
         except anthropic.PermissionDeniedError as e:
             raise FillError(f"Claude-API: keine Berechtigung ({e.message})") from e
         except anthropic.RateLimitError as e:
-            raise FillError("Claude-API: Rate-Limit erreicht, später erneut versuchen") from e
+            raise RetryableFillError("Claude-API: Rate-Limit erreicht") from e
         except anthropic.BadRequestError as e:
             raise FillError(f"Claude-API lehnt die Anfrage ab: {e.message}") from e
         except anthropic.APIStatusError as e:
-            raise FillError(f"Claude-API-Fehler {e.status_code}: {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise FillError("Keine Verbindung zur Claude-API") from e
+            cls = RetryableFillError if e.status_code >= 500 else FillError
+            raise cls(f"Claude-API-Fehler {e.status_code}: {e.message}") from e
+        except (anthropic.APIConnectionError, httpx.TransportError) as e:  # auch Abbruch mitten im Stream
+            raise RetryableFillError("Keine Verbindung zur Claude-API") from e
         except TypeError as e:
             if "authentication" in str(e):
                 raise FillError("Keine Claude-API-Zugangsdaten: `ant auth login` ausführen oder ANTHROPIC_API_KEY setzen") from e
@@ -262,13 +280,16 @@ class AboBackend:
         try:
             p = subprocess.run(cmd, cwd=self.dir, env=env, capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired as e:
-            raise FillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
+            raise RetryableFillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
+
+        def fail(msg: str):
+            raise (RetryableFillError if _net_problem(msg) else FillError)("Claude Code: " + msg[:300])
         try:
             d = json.loads(p.stdout)
         except json.JSONDecodeError:
-            raise FillError("Claude Code: " + ((p.stderr or p.stdout).strip()[:300] or f"Exit-Code {p.returncode}"))
+            fail((p.stderr or p.stdout).strip() or f"Exit-Code {p.returncode}")
         if d.get("is_error") or d.get("subtype") != "success" or d.get("structured_output") is None:
-            raise FillError("Claude Code: " + str(d.get("result") or d.get("subtype") or "unbekannter Fehler")[:300])
+            fail(str(d.get("result") or d.get("subtype") or "unbekannter Fehler"))
         self.session = d.get("session_id") or self.session
         u = d.get("usage") or {}
         result.usage["input"] += u.get("input_tokens", 0)
@@ -327,16 +348,21 @@ class Filler:
         self.log(f"Analysiere {n} Seite(n) …")
         pages = [(page_layout(doc[i]), page_png(doc, i, dpi)) for i in range(n)]
         doc.close()
+        net = None  # erster Verbindungsfehler – entscheidet, ob später automatisch neu versucht wird
         for k, name in enumerate(self.order):
             backend = None
             try:
                 backend = self._make(name)
                 return self._fill_with(backend, pages, n, dpi, src, dst, context)
             except FillError as e:
+                if isinstance(e, RetryableFillError) and net is None:
+                    net = e
                 if k + 1 < len(self.order):
                     nxt = self._make_label(self.order[k + 1])
                     self.log(f"{backend.label if backend else name} fehlgeschlagen ({e}) – versuche {nxt} …")
                     continue
+                if net is not None and not isinstance(e, RetryableFillError):
+                    raise RetryableFillError(f"{net} (danach: {e})") from e
                 raise
             finally:
                 if backend:
@@ -368,7 +394,12 @@ class Filler:
             filled.close()
             probs = ("Der Renderer meldet: " + "; ".join(result.problems)) if result.problems else ""
             self.log(f"Prüfrunde {rnd}: Claude kontrolliert das Ergebnis …")
-            data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
+            try:
+                data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
+            except FillError as e:  # Antworten sind schon fertig gerendert – nicht wegwerfen
+                result.unverified = str(e)
+                self.log(f"Prüfrunde {rnd} abgebrochen ({e}) – Ergebnis wird ungeprüft gespeichert.")
+                break
             result.rounds = rnd
             if data["all_ok"]:
                 self.log("Prüfung bestanden.")
