@@ -451,27 +451,21 @@ def tree(state: State, busy: set[str] = frozenset()) -> list[dict]:
 
 # ---------------------------------------------------------------- Import
 
-def extract_zip(zp: Path, dest: Path | None = None) -> Path:
-    """ZIP sicher entpacken (kein Pfad-Ausbruch). Liefert den Zielordner."""
+def extract_zip(zp: Path, dest: Path | None = None, max_mb: int | None = None) -> Path:
+    """ZIP sicher entpacken (kein Pfad-Ausbruch, Größengrenze gegen ZIP-Bomben). Liefert den Zielordner."""
+    max_mb = C.MAX_UNZIP_MB if max_mb is None else max_mb
+    limit = max_mb * 1024 * 1024
+    too_big = ValueError(f"{zp.name}: entpackt größer als {C.mb_text(max_mb)}")
     dest = unique(dest or zp.with_suffix(""))
     dest.mkdir(parents=True)
-    with zipfile.ZipFile(zp) as zf:
-        for info in zf.infolist():
-            name = info.filename
-            if info.flag_bits & 0x800 == 0:  # nicht als UTF-8 markiert → cp437 rückgängig machen
-                try:
-                    name = name.encode("cp437").decode("utf-8")
-                except (UnicodeEncodeError, UnicodeDecodeError):
-                    pass
-            name = nfc(name)
-            if info.is_dir() or name.startswith("__MACOSX/") or Path(name).name.startswith("."):
-                continue
-            target = (dest / name).resolve()
-            if dest.resolve() not in target.parents:
-                continue  # ../ oder absoluter Pfad → ignorieren
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+    try:
+        with zipfile.ZipFile(zp) as zf:
+            if sum(i.file_size for i in zf.infolist()) > limit:
+                raise too_big
+            _extract_members(zf, dest, limit, too_big)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     kids = list(dest.iterdir())
     if len(kids) == 1 and kids[0].is_dir():  # nur ein einzelner Ordner drin → eine Ebene hochziehen
         tmp = dest.with_name(dest.name + ".tmp")
@@ -479,6 +473,30 @@ def extract_zip(zp: Path, dest: Path | None = None) -> Path:
         dest.rmdir()
         tmp.rename(dest)
     return dest
+
+
+def _extract_members(zf: zipfile.ZipFile, dest: Path, limit: int, too_big: Exception):
+    written = 0
+    for info in zf.infolist():
+        name = info.filename
+        if info.flag_bits & 0x800 == 0:  # nicht als UTF-8 markiert → cp437 rückgängig machen
+            try:
+                name = name.encode("cp437").decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass
+        name = nfc(name)
+        if info.is_dir() or name.startswith("__MACOSX/") or Path(name).name.startswith("."):
+            continue
+        target = (dest / name).resolve()
+        if dest.resolve() not in target.parents:
+            continue  # ../ oder absoluter Pfad → ignorieren
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, open(target, "wb") as out:
+            while chunk := src.read(1024 * 1024):  # echte Bytes zählen, Header-Angaben können lügen
+                written += len(chunk)
+                if written > limit:
+                    raise too_big
+                out.write(chunk)
 
 
 def convert_to_pdf(p: Path, outdir: Path | None = None) -> Path:

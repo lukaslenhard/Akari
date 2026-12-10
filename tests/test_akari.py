@@ -584,3 +584,27 @@ def test_claude_login(tmp_path, monkeypatch):
         _login(c, "max", "max-pw-12345")
         assert c.get("/api/claude").status_code == 403
         assert c.post("/api/claude/abo/start").status_code == 403
+
+
+def test_upload_limits(root, monkeypatch, tmp_path):
+    import io, zipfile
+    from akari import config as C, inbox, library as L
+    assert C.MAX_UPLOAD_MB == 1024 and C.mb_text(1024) == "1 GB" and C.mb_text(150) == "150 MB"
+    monkeypatch.setattr(inbox, "_suggest", lambda *a, **k: None)
+    with L.use_root(root):
+        # Datei über dem Limit → abgelehnt, nichts bleibt liegen
+        monkeypatch.setattr(C, "MAX_UPLOAD_MB", 1)
+        with pytest.raises(ValueError, match=r"zu groß \(max\. 1 MB\)"):
+            inbox.add("gross.pdf", io.BytesIO(b"x" * (1024 * 1024 + 1)))
+        assert not any(inbox._dir().iterdir()) if inbox._dir().exists() else True
+        assert len(inbox.add("ok.pdf", io.BytesIO(b"x" * (1024 * 1024)))) == 1
+        # ZIP-Bombe: klein gepackt, entpackt über der Grenze → abgelehnt und aufgeräumt
+        monkeypatch.setattr(C, "MAX_UPLOAD_MB", 1024)
+        monkeypatch.setattr(C, "MAX_UNZIP_MB", 2)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", b"0" * (3 * 1024 * 1024))
+        before = set(inbox._dir().iterdir())
+        with pytest.raises(ValueError, match="entpackt größer als 2 MB"):
+            inbox.add("bombe.zip", io.BytesIO(buf.getvalue()))
+        assert set(inbox._dir().iterdir()) == before

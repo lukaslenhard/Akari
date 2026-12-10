@@ -15,7 +15,6 @@ from . import config as C
 from . import library as L
 from .organize import ablegen, vorschlagen, ziel
 
-MAX_UPLOAD = 150 * 1024 * 1024
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="akari-vorschlag")
 _lock = threading.RLock()
 
@@ -67,14 +66,14 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
         raise ValueError("ungültiger Dateiname")
     d = _new_item(name)
     dest = d / "inhalt" / name
-    size = 0
+    size, limit = 0, C.MAX_UPLOAD_MB * 1024 * 1024
     with open(dest, "wb") as fh:
         while chunk := stream.read(1024 * 1024):
             size += len(chunk)
-            if size > MAX_UPLOAD:
+            if size > limit:
                 fh.close()
                 shutil.rmtree(d)
-                raise ValueError(f"{name} ist zu groß (max. 150 MB)")
+                raise ValueError(f"{name} ist zu groß (max. {C.mb_text(C.MAX_UPLOAD_MB)})")
             fh.write(chunk)
     root = L.root()
 
@@ -84,7 +83,11 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     if dest.suffix.lower() not in C.ARCHIVES:
         return [_register(d, dest, start)]
     # ZIP: entpacken, Inhalt einzeln anbieten
-    out = L.extract_zip(dest, d / "entpackt")
+    try:
+        out = L.extract_zip(dest, d / "entpackt")
+    except ValueError:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
     items = []
     files = [f for f in sorted(out.rglob("*")) if f.is_file()]
     groups = [out] if not L._only_docs(out) else files

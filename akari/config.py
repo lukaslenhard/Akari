@@ -14,6 +14,12 @@ VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "2"))
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))
+MAX_UPLOAD_MB = int(os.environ.get("AKARI_MAX_UPLOAD_MB", "1024"))  # pro hochgeladener Datei
+MAX_UNZIP_MB = int(os.environ.get("AKARI_MAX_UNZIP_MB", "4096"))    # entpackter Inhalt pro ZIP
+
+
+def mb_text(mb: int) -> str:
+    return f"{mb / 1024:g} GB" if mb >= 1024 else f"{mb} MB"
 
 STATE_DIRNAME = ".akari"
 ORIGINALE = "Originale"
