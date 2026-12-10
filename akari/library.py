@@ -380,7 +380,6 @@ def baseline(state: State) -> int:
             state.data["files"][r] = {"status": "bestand", "note": "war beim Einrichten schon da", "ts": time.strftime("%Y-%m-%d %H:%M")}
             n += 1
     state.save()
-    eingang().mkdir(parents=True, exist_ok=True)
     return n
 
 

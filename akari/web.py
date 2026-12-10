@@ -153,7 +153,8 @@ def create_app(watch: bool = False) -> FastAPI:
                 n = L.baseline(state)
                 print(f"{root}: {n} vorhandene Datei(en) als Bestand gemerkt.")
             reset_stuck(state)
-            L.eingang().mkdir(parents=True, exist_ok=True)
+            if watch:  # den Ordner „Eingang“ gibt es nur, wenn er auch überwacht wird (Desktop)
+                L.eingang().mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

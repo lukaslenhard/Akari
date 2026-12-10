@@ -116,6 +116,7 @@ def test_baseline_and_pending(root):
     st = L.State()
     assert L.baseline(st) == 1 and L.pending(st) == []
     new = root / "ITS/Neu.pdf"; make_sheet(new)
+    (root / "Eingang").mkdir()  # legt der Desktop-Start (mit Überwachung) an
     (root / "Eingang" / "foto.jpg").write_bytes(b"x")
     bundle = root / "ITS/Tool"; bundle.mkdir(); (bundle / "a.py").write_text("x"); (bundle / "b.exe").write_bytes(b"x")
     (root / "Riedenburg/neu.pdf").write_bytes(b"x")
@@ -799,3 +800,14 @@ def test_zip_tiefe_unterordner_eine_gruppe(root):
     assert len(client.requests) == 2  # EN + alles unter LF8/02_sql in einer Anfrage
     prompt = str(client.requests[1]["messages"][0]["content"])
     assert "„LF8/02_sql“" in prompt and "„DQL/SQL5_Group By/c.pdf“" in prompt and "„DQL/old/d.pdf“" in prompt
+
+
+def test_eingang_nur_mit_ueberwachung(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from akari import config as C
+    from akari.web import create_app
+    monkeypatch.setattr(C, "ROOT", tmp_path / "ablage")
+    with TestClient(create_app(watch=False)) as c:  # Server: kein Eingang
+        c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
+        assert c.get("/api/me").json()["watch"] is False
+    assert (tmp_path / "ablage").is_dir() and not (tmp_path / "ablage" / "Eingang").exists()

@@ -129,6 +129,7 @@ def cmd_user(a):
 def cmd_init(a):
     state = L.State()
     n = L.baseline(state)
+    L.eingang().mkdir(parents=True, exist_ok=True)
     print(f"{n} Datei(en) als Bestand gemerkt. Ab jetzt werden nur neue Dateien automatisch ausgefüllt.")
 
 
