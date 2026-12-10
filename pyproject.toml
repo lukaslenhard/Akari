@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schulablage"
+version = "0.1.0"
+description = "Berufsschuldateien verwalten und neue Arbeitsblätter automatisch mit Claude ausfüllen"
+requires-python = ">=3.11"
+dependencies = [
+  "anthropic>=2.19",
+  "pymupdf>=1.24",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "python-multipart>=0.0.9",
+  "watchdog>=4",
+  "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx"]
+
+[project.scripts]
+schulablage = "schulablage.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["schulablage*"]
+
+[tool.setuptools.package-data]
+schulablage = ["static/*.html"]
