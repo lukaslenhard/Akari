@@ -13,8 +13,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -24,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config as C
+from .jsonio import read_json, write_json
 from .naming import ARTEN, EINGANG, display, is_topic, nfc, number_of
 
 _lock = threading.RLock()
@@ -34,6 +37,8 @@ DOC_LIKE = {".pdf", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".odp", ".
 IMAGES = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 VIEWABLE = {".pdf"} | IMAGES | C.CONVERTIBLE | {".odg", ".ppt", ".xls", ".xlsx", ".ods"}
 TEXTLIKE = {".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md"}
+SOFFICE_TIMEOUT = 180
+_FILLED = re.compile(re.escape(C.FILLED_MARK) + r"(?: \(\d+\))?$")  # auch „… (2)“ von unique()
 
 
 # ---------------------------------------------------------------- Pfade
@@ -72,24 +77,34 @@ def eingang() -> Path:
 
 
 def is_filled(p: Path) -> bool:
-    return "_ausgef" in nfc(p.stem)
+    return bool(_FILLED.search(nfc(p.stem)))
 
 
 def base_stem(p: Path) -> str:
-    return nfc(p.stem).split("_ausgef")[0]
+    return _FILLED.sub("", nfc(p.stem))
 
 
-def is_topic_name(name: str) -> bool:
-    return is_topic(name)
+is_topic_name = is_topic  # Alias für ältere Aufrufer
 
 
 def is_hidden(p: Path) -> bool:
     return any(x.startswith(".") for x in p.resolve().relative_to(root()).parts)
 
 
+_ablage_cache: dict[Path, tuple[int, dict]] = {}
+
+
 def ablage_settings() -> dict:
+    """Einstellungen der Ablage (.akari/ablage.json) – zwischengespeichert, solange sich die Datei nicht ändert."""
     f = state_dir() / "ablage.json"
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    try:
+        mtime = f.stat().st_mtime_ns
+    except FileNotFoundError:
+        return {}
+    hit = _ablage_cache.get(f)
+    if hit is None or hit[0] != mtime:
+        hit = _ablage_cache[f] = (mtime, read_json(f))
+    return dict(hit[1])
 
 
 def ausgenommen() -> set[str]:
@@ -99,9 +114,9 @@ def ausgenommen() -> set[str]:
 
 def set_ausgenommen(names: list[str]):
     f = state_dir() / "ablage.json"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(ablage_settings() | {"ausgenommen": sorted(set(names))}, ensure_ascii=False, indent=1),
-                 encoding="utf-8")
+    with _lock:
+        write_json(f, ablage_settings() | {"ausgenommen": sorted(set(names))}, private=False)
+        _ablage_cache.pop(f, None)
 
 
 @dataclass
@@ -176,8 +191,9 @@ def filled_target(orig: Path) -> Path:
     if not loc.fach:
         return orig.parent.parent / name
     d = loc.fach.joinpath(loc.topic, *loc.rest) if loc.topic else loc.fach
-    for q in (d.glob(f"{glob_escape(orig.stem)}_ausgef*.pdf") if d.is_dir() else []):
-        return q
+    for q in (d.glob(f"{glob_escape(orig.stem)}{C.FILLED_MARK}*.pdf") if d.is_dir() else []):
+        if is_filled(q) and base_stem(q) == nfc(orig.stem):
+            return q
     return d / name
 
 
@@ -187,7 +203,7 @@ def filled_name(p: Path) -> Path:
 
 def has_filled_sibling(p: Path) -> bool:
     stem = nfc(p.stem)
-    return any(base_stem(q) == stem for q in p.parent.glob("*_ausgef*.pdf"))
+    return any(is_filled(q) and base_stem(q) == stem for q in p.parent.glob(f"*{C.FILLED_MARK}*.pdf"))
 
 
 def unique(dest: Path) -> Path:
@@ -226,6 +242,18 @@ def remove_empty_dirs(start: Path):
             break
         d.rmdir()
         d = d.parent
+
+
+def prune_dirs(d: Path, keep: frozenset[str] = frozenset(), include_self: bool = False):
+    """Ordner unter d (von unten nach oben) entfernen, die leer sind oder nur versteckte Dateien wie .directory
+    enthalten. Ordnernamen in keep bleiben; versteckte Ordner (z. B. .git) werden nie angefasst."""
+    if not d.is_dir():
+        return
+    dirs = sorted((x for x in d.rglob("*") if x.is_dir() and not x.is_symlink()
+                   and not any(part.startswith(".") for part in x.relative_to(d).parts)), key=lambda x: -len(x.parts))
+    for x in dirs + ([d] if include_self else []):
+        if x.name not in keep and all(e.name.startswith(".") and e.is_file() and not e.is_symlink() for e in x.iterdir()):
+            shutil.rmtree(x)
 
 
 def faecher() -> list[Path]:
@@ -348,7 +376,7 @@ def _only_docs(d: Path) -> bool:
 
 def _scan(d: Path, level: str, out: list[Path]):
     for e in sorted(d.iterdir(), key=lambda x: x.name):
-        if e.name.startswith(".") or e.name == C.ORIGINALE:
+        if e.name.startswith(".") or e.name == C.ORIGINALE or e.is_symlink():
             continue
         if e.is_file():
             if not is_filled(e) and not has_filled_sibling(e):
@@ -503,11 +531,31 @@ def convert_to_pdf(p: Path, outdir: Path | None = None) -> Path:
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
         raise RuntimeError("LibreOffice (soffice) nicht installiert – Office-Dateien können nicht umgewandelt werden")
+    own = outdir is None
     outdir = outdir or Path(tempfile.mkdtemp(prefix="akari-"))
-    outdir.mkdir(parents=True, exist_ok=True)
-    subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(p)],
-                   check=True, capture_output=True, timeout=180)
-    pdf = outdir / (p.stem + ".pdf")
-    if not pdf.exists():
-        raise RuntimeError(f"Umwandlung fehlgeschlagen: {p.name}")
-    return pdf
+    # eigenes LibreOffice-Profil pro Aufruf: sonst scheitern parallele Läufe (oder ein offenes LibreOffice) stillschweigend
+    profile = Path(tempfile.mkdtemp(prefix="akari-lo-"))
+    cmd = [soffice, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf",
+           "--outdir", str(outdir), str(p)]
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                out, err = proc.communicate(timeout=SOFFICE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):  # ganze Prozessgruppe, soffice startet Kindprozesse
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, out, err)
+        pdf = outdir / (p.stem + ".pdf")
+        if not pdf.exists():
+            raise RuntimeError(f"Umwandlung fehlgeschlagen: {p.name}")
+        return pdf
+    except BaseException:
+        if own:
+            shutil.rmtree(outdir, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)

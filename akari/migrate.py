@@ -22,13 +22,23 @@ OLD_CATS = {"Arbeitsblätter": "arbeitsblatt", "Skripte": "skript", "Material": 
 CAT_ORDER = {"arbeitsblatt": 0, "skript": 1, "material": 2}
 
 
+def _has_content(d: Path) -> bool:
+    """Enthält d echte Dateien? Versteckte Dateien (z. B. .directory vom Dateimanager) zählen nicht."""
+    return any(f.is_file() and not any(x.startswith(".") for x in f.relative_to(d).parts) for f in d.rglob("*"))
+
+
 def lehrjahre() -> list[tuple[int, Path]]:
     out = []
     for d in L.root().iterdir():
         m = _LJ.match(d.name)
-        if d.is_dir() and m:
+        if d.is_dir() and m and _has_content(d):
             out.append((int(m.group(1)), d))
     return sorted(out)
+
+
+def _is_fach(d: Path) -> bool:
+    """Sieht schon wie ein Fach im neuen Schema aus (Originale/ oder Themenordner NN_…)?"""
+    return any(e.is_dir() and (e.name == C.ORIGINALE or is_topic(e.name)) for e in d.iterdir())
 
 
 def needed() -> bool:
@@ -126,11 +136,14 @@ def plan_all() -> list[dict]:
 
 
 def run(apply: bool, log: Callable[[str], None] = print) -> list[dict]:
+    if not needed():
+        return []
     _rename_state_dir(log) if apply else None
     if apply:
-        # Ordner auf oberster Ebene, die weder Lehrjahr noch Eingang sind (z. B. Riedenburg), nie als Fach behandeln
+        # Ordner auf oberster Ebene, die weder Lehrjahr, Eingang noch schon ein Fach sind (z. B. Riedenburg),
+        # nie als Fach behandeln
         others = [d.name for d in L.root().iterdir() if d.is_dir() and not d.name.startswith(".")
-                  and not _LJ.match(d.name) and d.name != EINGANG]
+                  and not _LJ.match(d.name) and d.name != EINGANG and not _is_fach(d)]
         if others:
             L.set_ausgenommen(sorted(L.ausgenommen() | set(others)))
             log("Ausgenommen (kein Fach): " + ", ".join(others))
@@ -140,11 +153,8 @@ def run(apply: bool, log: Callable[[str], None] = print) -> list[dict]:
         if apply:
             O.apply(pl, log=log, name="umstellung")
     if apply:
-        for _, ljdir in lehrjahre():
-            for d in sorted((x for x in ljdir.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
-                if not any(d.iterdir()):
-                    d.rmdir()
-            if not any(ljdir.iterdir()):
-                ljdir.rmdir()
+        for d in L.root().iterdir():  # leere Lehrjahr-Ordner (auch mit liegengebliebenen Punktdateien) entfernen
+            if d.is_dir() and _LJ.match(d.name):
+                L.prune_dirs(d, include_self=True)
         L.eingang().mkdir(exist_ok=True)
     return plans

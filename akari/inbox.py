@@ -8,6 +8,8 @@ import secrets
 import shutil
 import threading
 import time
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import BinaryIO
@@ -53,7 +55,7 @@ def path_of(item_id: str) -> Path:
     return d / "inhalt" / m["datei"]
 
 
-def _new_item(name: str) -> Path:
+def _new_item() -> Path:
     item_id = secrets.token_hex(6)
     d = _dir() / item_id
     (d / "inhalt").mkdir(parents=True)
@@ -101,15 +103,21 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     name = Path(filename or "datei").name
     if not name or name.startswith("."):
         raise ValueError("ungültiger Dateiname")
-    d = _new_item(name)
+    d = _new_item()
+    try:
+        return _add(d, name, stream, fach, vorschlag_client, auto)
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)  # bei jedem Fehler nichts halb Hochgeladenes liegen lassen
+        raise
+
+
+def _add(d: Path, name: str, stream: BinaryIO, fach: str | None, vorschlag_client, auto: bool) -> list[dict]:
     dest = d / "inhalt" / name
     size, limit = 0, C.MAX_UPLOAD_MB * 1024 * 1024
     with open(dest, "wb") as fh:
         while chunk := stream.read(1024 * 1024):
             size += len(chunk)
             if size > limit:
-                fh.close()
-                shutil.rmtree(d)
                 raise ValueError(f"{name} ist zu groß (max. {C.mb_text(C.MAX_UPLOAD_MB)})")
             fh.write(chunk)
     root = L.root()
@@ -122,12 +130,13 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     # ZIP: entpacken; jede Datei einzeln einordnen, Ordner für Ordner vorschlagen lassen
     try:
         out = L.extract_zip(dest, d / "entpackt")
-    except ValueError:
-        shutil.rmtree(d, ignore_errors=True)
-        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as e:
+        raise ValueError(f"{name}: ZIP-Archiv ist beschädigt oder nutzt ein nicht unterstütztes Format") from e
+    except RuntimeError as e:  # zipfile meldet verschlüsselte Einträge als RuntimeError
+        raise ValueError(f"{name}: ZIP-Archiv ist verschlüsselt (Passwort) oder beschädigt") from e
     units = _zip_units(out)
     if units == [out]:  # ganzes ZIP ist ein Software-Projekt
-        nd = _new_item(name)
+        nd = _new_item()
         target = nd / "inhalt" / Path(name).stem
         shutil.move(str(out), target)
         item = _register(nd, target, start, auto=auto)
@@ -137,7 +146,7 @@ def add(filename: str, stream: BinaryIO, fach: str | None = None, vorschlag_clie
     for src in units:
         rel = src.relative_to(out)
         ordner = "/".join(rel.parent.parts[:GROUP_DEPTH])  # tiefere Unterordner zählen zum selben Thema
-        nd = _new_item(src.name)
+        nd = _new_item()
         target = nd / "inhalt" / src.name
         shutil.move(str(src), target)
         items.append(_register(nd, target, auto=auto, herkunft=rel.as_posix()))
@@ -280,16 +289,20 @@ def listing() -> list[dict]:
 def _listing() -> list[dict]:
     if not _dir().is_dir():
         return []
+    entries = []
+    for d in _dir().iterdir():
+        try:  # ein Eintrag kann zwischendurch abgelegt (gelöscht) werden
+            entries.append((d.stat().st_mtime, d, _meta(d)))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
     out = []
-    for d in sorted(_dir().iterdir(), key=lambda x: x.stat().st_mtime):
-        if (d / "meta.json").exists():
-            m = _meta(d)
-            if m.get("vorschlag"):
-                try:
-                    m["ziel"] = vorschau(d.name, m["vorschlag"])
-                except Exception:
-                    m["ziel"] = None
-            out.append(m)
+    for _, d, m in sorted(entries, key=lambda e: e[0]):
+        if m.get("vorschlag"):
+            try:
+                m["ziel"] = vorschau(d.name, m["vorschlag"])
+            except Exception:
+                m["ziel"] = None
+        out.append(m)
     return out
 
 
