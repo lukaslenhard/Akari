@@ -71,7 +71,7 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 1. Seitenbilder mit Raster und eine genaue Layoutliste gehen an Claude.
 2. Claude liefert die Einträge als Structured Output.
 3. Akari legt die Einträge blau über das Original (`*_ausgefuellt.pdf`), das leere Original wandert nach `Originale/`.
-4. Bis zu 2 Prüfrunden: Claude kontrolliert die gerenderten Seiten.
+4. Eine Prüfrunde (mittlerer Effort, ohne den Plan-Kontext): Claude sieht nur die gerenderten Seiten mit Einträgen und meldet Korrekturen für einzelne Einträge.
 
 ## Konten
 
@@ -140,7 +140,8 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend au
 | `AKARI_MODEL` | `claude-opus-5-5` | Modell für die API |
 | `AKARI_ABO_MODEL` | `opus` | Modell-Alias für Claude Code |
 | `AKARI_EFFORT` | `high` | `low` … `max` |
-| `AKARI_VERIFY_ROUNDS` | `2` | Prüfrunden pro Blatt |
+| `AKARI_REVIEW_EFFORT` | `medium` | Effort der Prüfrunde |
+| `AKARI_VERIFY_ROUNDS` | `1` | Prüfrunden pro Blatt |
 | `AKARI_SESSION_DAYS` | `30` | Gültigkeit einer Anmeldung |
 | `AKARI_MAX_UPLOAD_MB` | `1024` | Größe pro hochgeladener Datei |
 | `AKARI_MAX_UNZIP_MB` | `4096` | entpackter Inhalt pro ZIP (Schutz vor ZIP-Bomben) |

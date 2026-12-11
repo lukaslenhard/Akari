@@ -73,7 +73,7 @@ ITEMS = [
 ]
 PLAN = {"is_worksheet": True, "reason": "Aufgaben", "items": ITEMS,
         "appendix": [{"title": "Lösung zu Aufgabe 2", "text": "Ausführliche Lösung …"}], "notes": "Alles beantwortet."}
-REVIEW_OK = {"all_ok": True, "problems": [], "items": [], "appendix": [], "notes": ""}
+REVIEW_OK = {"all_ok": True, "problems": [], "remove": [], "items": [], "appendix_changed": False, "appendix": []}
 NO_SHEET = {"is_worksheet": False, "reason": "nur Infotext", "items": [], "appendix": [], "notes": ""}
 
 
@@ -182,7 +182,7 @@ def test_review_correction_and_refill(root):
     from akari.pipeline import process
     L.baseline(L.State())
     new = root / "ITS/Neu.pdf"; make_sheet(new)
-    fixed = dict(REVIEW_OK, all_ok=False, problems=["zu klein"], items=ITEMS[:1], appendix=[], notes="korrigiert")
+    fixed = dict(REVIEW_OK, all_ok=False, problems=["zu klein"], remove=[2, 3], appendix_changed=True)
     process(new, log=print, filler=filler(PLAN, fixed, REVIEW_OK), ask_client=FakeClient(vs()))
     filled = root / "ITS/01_OSI/02_OSI_Fragen_ausgefuellt.pdf"
     assert len(pymupdf.open(filled)) == 1
@@ -440,9 +440,11 @@ def test_watcher(root):
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, pathlib
 a = sys.argv[1:]
+msg = json.loads(sys.stdin.readline())["message"]["content"]
 log = pathlib.Path(os.environ["FAKE_LOG"])
 with log.open("a") as f:
-    f.write(json.dumps({"args": a, "cwd": os.getcwd(), "key": "ANTHROPIC_API_KEY" in os.environ}) + "\n")
+    f.write(json.dumps({"args": a, "cwd": os.getcwd(), "key": "ANTHROPIC_API_KEY" in os.environ,
+                        "images": sum(isinstance(c, dict) and c["type"] == "image" for c in msg)}) + "\n")
 if os.environ.get("FAKE_FAIL"):
     print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "Claude AI usage limit reached"}))
     sys.exit(1)
@@ -453,11 +455,12 @@ if "thema" in props:
     assert a[a.index("--tools") + 1] == ""
     out = json.loads(os.environ["FAKE_EIN"])
 elif "all_ok" in props:
-    assert "--resume" in a and list(cwd.glob("pruefung1_*.png"))
-    out = {"all_ok": True, "problems": [], "items": [], "appendix": [], "notes": ""}
+    assert "Bisherige Einträge" in msg[-1]["text"]
+    out = {"all_ok": True, "problems": [], "remove": [], "items": [], "appendix_changed": False, "appendix": []}
 else:
-    assert (cwd / "layout_01.txt").exists() and (cwd / "seite_01.png").exists()
+    assert "=== Seite 1" in msg[0]["text"] and msg[1]["type"] == "image"
     out = json.loads(os.environ["FAKE_PLAN"])
+print(json.dumps({"type": "system", "subtype": "init"}))
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "s-1",
                   "structured_output": out, "usage": {"input_tokens": 5, "output_tokens": 7}}))
 '''
@@ -486,7 +489,9 @@ def test_abo_backend(root, fake_claude):
     assert filled.exists()
     calls = [json.loads(x) for x in fake_claude.read_text().splitlines()]
     assert len(calls) == 3 and not any(c["key"] for c in calls)      # API-Key nie an Claude Code weitergereicht
-    assert calls[2]["args"][calls[2]["args"].index("--resume") + 1] == "s-1"
+    assert not any("--resume" in c["args"] for c in calls)            # Prüfrunde ohne den Plan-Kontext
+    assert [c["images"] for c in calls] == [0, 1, 1]                  # Bilder direkt in der Nachricht, ohne Read
+    assert all(c["args"][c["args"].index("--tools") + 1] == "" for c in calls)
     assert not Path(calls[1]["cwd"]).exists()
     assert L.State().get(L.rel(filled))["kosten"] == "Abo"
 

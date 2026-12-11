@@ -10,7 +10,8 @@ CLAUDE_BIN = os.environ.get("AKARI_CLAUDE_BIN", "")  # leer = `claude` aus dem P
 ABO_MODEL = os.environ.get("AKARI_ABO_MODEL", "opus")  # Modell-Alias für Claude Code
 MODEL = os.environ.get("AKARI_MODEL", "claude-opus-5-5")
 EFFORT = os.environ.get("AKARI_EFFORT", "high")  # low | medium | high | xhigh | max
-VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "2"))
+REVIEW_EFFORT = os.environ.get("AKARI_REVIEW_EFFORT", "medium")  # Prüfrunde braucht weniger Nachdenken als der Plan
+VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "1"))
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))

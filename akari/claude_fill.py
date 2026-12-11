@@ -3,7 +3,8 @@
 Ablauf (vom Code gesteuert, kein Agent):
   1. Plan: Seitenbilder mit Koordinatenraster + exakte Layoutliste → Claude liefert Einträge (Structured Output).
   2. Rendern: Einträge blau ins PDF schreiben.
-  3. Prüfen: gerenderte Seiten zurück an Claude; bei Problemen kommt eine korrigierte Liste (max. VERIFY_ROUNDS).
+  3. Prüfen: gerenderte Seiten mit Einträgen in neuem, schlankem Kontext zurück an Claude; bei Problemen kommen nur
+     Korrekturen (zu entfernende Nummern + neue Einträge), max. VERIFY_ROUNDS Runden.
 """
 from __future__ import annotations
 
@@ -66,17 +67,18 @@ REVIEW_SCHEMA = {
     "properties": {
         "all_ok": {"type": "boolean"},
         "problems": {"type": "array", "items": {"type": "string"}},
-        "items": {"type": "array", "items": _ITEM},
+        "remove": {"type": "array", "items": {"type": "integer"}, "description": "Nummern der Einträge, die wegfallen oder ersetzt werden"},
+        "items": {"type": "array", "items": _ITEM, "description": "nur neue bzw. ersetzende Einträge"},
+        "appendix_changed": {"type": "boolean"},
         "appendix": {"type": "array", "items": _APPENDIX},
-        "notes": {"type": "string"},
     },
-    "required": ["all_ok", "problems", "items", "appendix", "notes"],
+    "required": ["all_ok", "problems", "remove", "items", "appendix_changed", "appendix"],
     "additionalProperties": False,
 }
 
 SYSTEM = """Du füllst Arbeitsblätter einer deutschen Berufsschule aus. Der Schüler macht eine Ausbildung zum Fachinformatiker für Systemintegration (Fächer u. a. IT-Systeme, IT-Technik, Anwendungsentwicklung/Programmierung, BGP – Betriebs- und Geschäftsprozesse, Deutsch, Englisch, Politik und Gesellschaft, Religion/Ethik). Deine Einträge werden später blau über das Original-PDF gelegt.
 
-Du bekommst jede Seite zweimal: als Bild mit rotem Koordinatenraster (Linien alle 50 pt, beschriftet in PDF-Punkten) und als exakte Layoutliste (Textzeilen T mit Begrenzungsrahmen und Grundlinie, Unterstrich-Lücken U, waagerechte Linien H, senkrechte Linien V, Rechtecke/Zellen R, Ankreuzkästchen B). Koordinaten sind PDF-Punkte, Ursprung oben links, y wächst nach unten.
+Du bekommst jede Seite zweimal: als Bild mit rotem Koordinatenraster (Linien alle 50 pt, beschriftet in PDF-Punkten) und als exakte Layoutliste (Textzeilen T mit Begrenzungsrahmen, Grundlinie b und Schriftgröße sz, Unterstrich-Lücken U, waagerechte Linien H, senkrechte Linien V, Rechtecke/Zellen R, Ankreuzkästchen B). Koordinaten sind PDF-Punkte, Ursprung oben links, y wächst nach unten.
 
 1. Arbeitsblatt oder nicht?
 is_worksheet = true, wenn das Dokument Aufgaben oder Platz für Eintragungen durch den Schüler enthält (Lücken, Schreiblinien, leere Tabellenzellen, Ankreuzfragen, Fragen mit Antwortfeld, Skripte mit Aufgaben). false bei reinen Infotexten, Folien, Musterlösungen, Belegsätzen ohne Aufgaben, Einteilungslisten u. Ä. – dann items und appendix leer lassen und in reason kurz begründen.
@@ -101,14 +103,19 @@ is_worksheet = true, wenn das Dokument Aufgaben oder Platz für Eintragungen dur
 
 4. notes: 1–3 kurze deutsche Sätze für den Schüler: getroffene Annahmen, bewusst leer gelassene Felder, Richtwerte."""
 
-REVIEW_PROMPT = """Hier sind die gerenderten Seiten mit deinen Einträgen in Blau (wieder mit Raster). {probs}
+REVIEW_PROMPT = """Prüfe ein bereits ausgefülltes Arbeitsblatt. Die Bilder zeigen die Seiten mit den Einträgen in Blau (mit rotem Koordinatenraster in PDF-Punkten). {probs}
+Bisherige Einträge (Nr. Seite kind x0,y0,x1,y1 font_size line_spacing align: Text):
+{items}
+
 Prüfe jede Seite genau:
 - Überdeckt ein blauer Eintrag gedruckten Text, ragt er aus seiner Zelle/Linie heraus oder steht er in der falschen Zeile/Spalte?
 - Ist Text abgeschnitten, unlesbar klein oder zu groß?
-- Fehlt eine Aufgabe oder Lücke? Ist eine Antwort fachlich falsch?
-Wenn alles passt: all_ok = true, problems = [], items = [], appendix = [], notes = "".
-Sonst: all_ok = false, problems kurz auflisten, und items + appendix VOLLSTÄNDIG neu angeben (die neue Liste ersetzt die alte komplett, auch unveränderte Einträge wieder aufnehmen); notes wie zuvor."""
+- Fehlt eine Aufgabe oder Lücke? Ist eine Antwort eindeutig fachlich falsch? Richtige Antworten nicht umformulieren.
+Wenn alles passt: all_ok = true, problems = [], remove = [], items = [], appendix_changed = false, appendix = [].
+Sonst: all_ok = false, problems kurz auflisten, nur die Korrekturen angeben: remove = Nummern der Einträge, die wegfallen oder ersetzt werden; items = nur neue bzw. ersetzende Einträge (vollständig, mit vollem Text); alle anderen Einträge bleiben unverändert. appendix_changed = true nur, wenn das Lösungsblatt geändert werden muss – dann appendix vollständig neu, sonst appendix = []."""
 
+
+PLAN_PROMPT = "Datei: {context}\nFülle das Arbeitsblatt aus."
 
 ASK_SYSTEM = """Du hilfst, die Unterrichtsdateien eines Berufsschülers (Fachinformatiker Systemintegration) ordentlich abzulegen. Antworte ausschließlich mit dem verlangten JSON. Titel und Themennamen sind kurz, sachlich und auf Deutsch (bei Englisch-Material dürfen sie englisch sein), ohne Lehrerkürzel, Versionsnummern, Klassen- oder Datumscodes."""
 
@@ -139,6 +146,27 @@ class FillResult:
         self.items = [Item(**it) for it in data["items"]]
         self.appendix = [Appendix(**a) for a in data["appendix"]]
 
+    def apply_review(self, data: dict) -> bool:
+        """Korrekturen der Prüfrunde einarbeiten (remove = 1-basierte Nummern, items = neue/ersetzende Einträge).
+        Gibt zurück, ob sich etwas geändert hat."""
+        drop = {n for n in data["remove"] if 1 <= n <= len(self.items)}
+        new = [Item(**it) for it in data["items"]]
+        if len(drop) == len(self.items) and not new:  # alles löschen ohne Ersatz ist sicher ein Fehler
+            drop = set()
+        changed = bool(drop or new)
+        if changed:
+            self.items = [it for i, it in enumerate(self.items, 1) if i not in drop] + new
+        if data["appendix_changed"]:
+            self.appendix = [Appendix(**a) for a in data["appendix"]]
+            changed = True
+        return changed
+
+    def item_list(self) -> str:
+        """Kompakte, nummerierte Liste der Einträge für die Prüfrunde."""
+        return "\n".join(f"{i}. S{it.page} {it.kind} {it.x0:.0f},{it.y0:.0f},{it.x1:.0f},{it.y1:.0f} {it.font_size:g} "
+                         f"{it.line_spacing:g} {it.align}" + (f": {it.text}" if it.text else "")
+                         for i, it in enumerate(self.items, 1))
+
     def cost_usd(self) -> float | None:
         if self.backend != "api":
             return None
@@ -160,6 +188,15 @@ def _dpi(n: int) -> int:
     return 110 if n <= 12 else 85 if n <= 30 else 65
 
 
+def _content(pages: list[tuple[str, bytes]], prompt: str) -> list:
+    """Eine Nachricht aus (Text, Bild)-Paaren pro Seite plus Auftrag – identisch für API und Abo."""
+    content: list = []
+    for text, png in pages:
+        content += [{"type": "text", "text": text}, _img(png)]
+    content.append({"type": "text", "text": prompt})
+    return content
+
+
 class ApiBackend:
     """Claude API (Anthropic SDK) – wird nach Verbrauch über die Claude Console abgerechnet."""
     name, label = "api", "Claude API"
@@ -171,7 +208,6 @@ class ApiBackend:
             client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
         self.client = client
         self.messages: list = []
-        self.raw = None
 
     def _call(self, schema: dict, result: FillResult, effort: str | None = None, system: str = "") -> dict:
         try:
@@ -217,24 +253,15 @@ class ApiBackend:
             data = json.loads(text)
         except json.JSONDecodeError as e:
             raise FillError("Claude hat kein gültiges JSON geliefert") from e
-        self.raw = msg.content
         return data
 
     def plan(self, pages: list[tuple[str, bytes]], context: str, result: FillResult) -> dict:
-        content: list = []
-        for layout, png in pages:
-            content += [{"type": "text", "text": layout}, _img(png)]
-        content.append({"type": "text", "text": f"Datei: {context}\nFülle das Arbeitsblatt aus."})
-        self.messages = [{"role": "user", "content": content}]
+        self.messages = [{"role": "user", "content": _content(pages, PLAN_PROMPT.format(context=context))}]
         return self._call(PLAN_SCHEMA, result)
 
     def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
-        content: list = []
-        for label, png in pages:
-            content += [{"type": "text", "text": label}, _img(png)]
-        content.append({"type": "text", "text": prompt})
-        self.messages += [{"role": "assistant", "content": self.raw}, {"role": "user", "content": content}]
-        return self._call(REVIEW_SCHEMA, result)
+        self.messages = [{"role": "user", "content": _content(pages, prompt)}]  # neuer Kontext ohne Plan-Bilder
+        return self._call(REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
     def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
         self.messages = [{"role": "user", "content": prompt}]
@@ -256,19 +283,16 @@ class AboBackend:
         if not exe:
             raise FillError("Claude Code (`claude`) ist nicht installiert")
         self.exe = exe
-        self.dir = Path(tempfile.mkdtemp(prefix="akari-cc-"))
-        self.session: str | None = None
-        self.round = 0
+        self.dir = Path(tempfile.mkdtemp(prefix="akari-cc-"))  # leerer Arbeitsordner, Claude bekommt keine Werkzeuge
 
-    def _run(self, prompt: str, schema: dict, result: FillResult, tools: str = "Read", effort: str | None = None,
+    def _run(self, content: str | list, schema: dict, result: FillResult, effort: str | None = None,
              system: str = "") -> dict:
-        cmd = [self.exe, "-p", prompt, "--output-format", "json", "--json-schema", json.dumps(schema),
-               "--tools", tools, "--permission-mode", "dontAsk", "--strict-mcp-config",
+        """Ein Aufruf = eine Nachricht. Bilder gehen per stream-json direkt mit (wie bei der API) statt über
+        Read-Werkzeugaufrufe – jeder Werkzeug-Turn würde den ganzen Kontext erneut verbrauchen."""
+        cmd = [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+               "--json-schema", json.dumps(schema), "--tools", "", "--permission-mode", "dontAsk", "--strict-mcp-config",
                "--model", C.ABO_MODEL, "--effort", effort or C.EFFORT, "--append-system-prompt", system or SYSTEM]
-        if tools:
-            cmd += ["--allowedTools", tools]
-        if self.session:
-            cmd += ["--resume", self.session]
+        msg = json.dumps({"type": "user", "message": {"role": "user", "content": content}})
         # API-Zugangsdaten entfernen, damit Claude Code garantiert über das Abo läuft
         env = {k: v for k, v in os.environ.items() if k not in self._STRIP}
         from . import claude_login
@@ -276,43 +300,33 @@ class AboBackend:
         if token:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = token
         try:
-            p = subprocess.run(cmd, cwd=self.dir, env=env, capture_output=True, text=True, timeout=1800)
+            p = subprocess.run(cmd, input=msg + "\n", cwd=self.dir, env=env, capture_output=True, text=True,
+                               timeout=1800)
         except subprocess.TimeoutExpired as e:
             raise FillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
-        try:
-            d = json.loads(p.stdout)
-        except json.JSONDecodeError:
-            raise FillError("Claude Code: " + ((p.stderr or p.stdout).strip()[:300] or f"Exit-Code {p.returncode}"))
+        d = None
+        for line in (p.stdout or "").splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "result":
+                d = ev
+        if d is None:
+            raise FillError("Claude Code: " + ((p.stderr or p.stdout or "").strip()[:300] or f"Exit-Code {p.returncode}"))
         if d.get("is_error") or d.get("subtype") != "success" or d.get("structured_output") is None:
             raise FillError("Claude Code: " + str(d.get("result") or d.get("subtype") or "unbekannter Fehler")[:300])
-        self.session = d.get("session_id") or self.session
         result.add_usage(d.get("usage") or {})
         return d["structured_output"]
 
     def plan(self, pages: list[tuple[str, bytes]], context: str, result: FillResult) -> dict:
-        names = []
-        for i, (layout, png) in enumerate(pages, 1):
-            (self.dir / f"layout_{i:02d}.txt").write_text(layout, encoding="utf-8")
-            (self.dir / f"seite_{i:02d}.png").write_bytes(png)
-            names.append(f"layout_{i:02d}.txt + seite_{i:02d}.png")
-        prompt = (f"Datei: {context} ({len(pages)} Seite(n)).\n"
-                  "Lies mit dem Read-Werkzeug für JEDE Seite die Layoutliste und das Rasterbild aus diesem Ordner: "
-                  + "; ".join(names) + ".\nFülle danach das Arbeitsblatt aus und antworte mit dem JSON gemäß Schema.")
-        return self._run(prompt, PLAN_SCHEMA, result)
+        return self._run(_content(pages, PLAN_PROMPT.format(context=context)), PLAN_SCHEMA, result)
 
     def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
-        self.round += 1
-        names = []
-        for i, (label, png) in enumerate(pages, 1):
-            fn = f"pruefung{self.round}_{i:02d}.png"
-            (self.dir / fn).write_bytes(png)
-            names.append(f"{fn} = {label}")
-        intro = "Lies mit dem Read-Werkzeug die gerenderten Seiten: " + "; ".join(names) + ".\n"
-        return self._run(intro + prompt, REVIEW_SCHEMA, result)
+        return self._run(_content(pages, prompt), REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
     def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
-        self.session = None
-        return self._run(prompt, schema, result, tools="", effort=effort, system=ASK_SYSTEM)
+        return self._run(prompt, schema, result, effort=effort, system=ASK_SYSTEM)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -371,15 +385,18 @@ class Filler:
         self.log(f"{len(result.items)} Einträge, {len(result.appendix)} Lösungsblatt-Abschnitt(e) – rendere …")
         result.problems = render(src, dst, result.items, result.appendix)
 
+        review_dpi = min(dpi, 85)  # zum Prüfen reicht eine niedrigere Auflösung
         for rnd in range(1, C.VERIFY_ROUNDS + 1):
+            # nur Seiten mit Einträgen; das Lösungsblatt ist reiner Text von Claude und wird nicht als Bild geprüft
             with pymupdf.open(dst) as filled:
-                idxs = sorted({it.page - 1 for it in result.items if 1 <= it.page <= n} | set(range(n, len(filled))))
-                review = [(f"Seite {i + 1}" + (" (Lösungsblatt)" if i >= n else ""), page_png(filled, i, dpi))
-                          for i in idxs[:40]]
+                idxs = sorted({it.page - 1 for it in result.items if 1 <= it.page <= n})
+                review = [(f"Seite {i + 1}", page_png(filled, i, review_dpi)) for i in idxs[:40]]
+            if not review:
+                break
             probs = ("Der Renderer meldet: " + "; ".join(result.problems)) if result.problems else ""
             self.log(f"Prüfrunde {rnd}: Claude kontrolliert das Ergebnis …")
             try:
-                data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
+                data = backend.review(review, REVIEW_PROMPT.format(probs=probs, items=result.item_list()), result)
             except FillError as e:  # fertiges Ergebnis behalten statt mit dem nächsten Backend neu zu bezahlen
                 self.log(f"Prüfrunde {rnd} fehlgeschlagen ({e}) – behalte das bisherige Ergebnis")
                 result.notes = (result.notes + " " if result.notes else "") + f"(Prüfung abgebrochen: {e})"
@@ -389,12 +406,9 @@ class Filler:
                 self.log("Prüfung bestanden.")
                 break
             self.log("Korrekturen: " + "; ".join(data["problems"])[:300])
-            if not data["items"]:  # leere Korrekturliste würde alle Antworten löschen
-                self.log("Korrektur ohne Einträge – behalte die bisherigen Antworten")
+            if not result.apply_review(data):
+                self.log("Korrektur ohne Änderungen – behalte die bisherigen Antworten")
                 break
-            result.set_answers(data)
-            if data["notes"]:
-                result.notes = data["notes"]
             result.problems = render(src, dst, result.items, result.appendix)
         return result
 

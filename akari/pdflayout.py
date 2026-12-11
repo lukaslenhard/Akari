@@ -5,7 +5,7 @@ from __future__ import annotations
 import pymupdf
 
 BOXES = set("☐□❑▢◻○◯")
-MAX_ITEMS = 400  # pro Kategorie und Seite
+MAX_ITEMS = 150  # pro Kategorie und Seite
 
 
 def _f(v: float) -> str:
@@ -54,7 +54,7 @@ def page_layout(page: pymupdf.Page) -> str:
                     boxes.append(((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0))
             shown = text.replace("_" * 5, "").strip() or "[Schreiblinie aus _]"
             x0, y0, x1, y1 = pymupdf.Rect(ln["bbox"]) * m
-            lines.append(f"T {_f(x0)},{_f(y0)},{_f(x1)},{_f(y1)} base={_f(base)} sz={size:.1f}: {shown[:160]}")
+            lines.append(f"T {_f(x0)},{_f(y0)},{_f(x1)},{_f(y1)} b={_f(base)} sz={size:.0f}: {shown[:80]}")
 
     hl, vl, rects = set(), set(), set()
     for dr in page.get_drawings():
