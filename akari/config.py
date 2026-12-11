@@ -17,6 +17,7 @@ SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))
 ABLAGEN = os.environ.get("AKARI_ABLAGEN", "")  # Ordner für die Ablagen neuer Konten (leer = DATA/ablagen)
 MAX_UPLOAD_MB = int(os.environ.get("AKARI_MAX_UPLOAD_MB", "1024"))  # pro hochgeladener Datei
 MAX_UNZIP_MB = int(os.environ.get("AKARI_MAX_UNZIP_MB", "4096"))    # entpackter Inhalt pro ZIP
+TRUSTED_PROXIES = set(os.environ.get("AKARI_TRUSTED_PROXIES", "127.0.0.1 ::1").split())  # nur diese dürfen CF-Connecting-IP setzen
 
 
 def mb_text(mb: int) -> str:

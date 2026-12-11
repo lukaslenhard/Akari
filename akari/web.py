@@ -43,30 +43,38 @@ class LoginThrottle:
             self.fails.pop(key, None)
         return ts
 
-    def blocked(self, ip: str, name: str) -> bool:
+    def attempt(self, ip: str, name: str) -> float | None:
+        """Zählt den Versuch sofort (atomar, auch bei parallelen Anfragen) – None = gesperrt."""
         now = time.time()
+        keys = ("ip:" + ip, "name:" + name.strip().lower())
         with self.lock:
-            return (len(self._recent("ip:" + ip, now)) >= LOGIN_MAX_PER_IP
-                    or len(self._recent("name:" + name.lower(), now)) >= LOGIN_MAX_PER_NAME)
-
-    def fail(self, ip: str, name: str):
-        now = time.time()
-        with self.lock:
-            for k in ("ip:" + ip, "name:" + name.lower()):
+            if (len(self._recent(keys[0], now)) >= LOGIN_MAX_PER_IP
+                    or len(self._recent(keys[1], now)) >= LOGIN_MAX_PER_NAME):
+                return None
+            for k in keys:
                 self.fails.setdefault(k, []).append(now)
+            return now
 
-    def ok(self, ip: str):
+    def succeeded(self, ip: str, name: str, stamp: float):
+        """Ein erfolgreicher Login nimmt nur seinen eigenen Versuch zurück, nicht frühere Fehlversuche."""
         with self.lock:
-            self.fails.pop("ip:" + ip, None)
+            for k in ("ip:" + ip, "name:" + name.strip().lower()):
+                ts = self.fails.get(k)
+                if ts and stamp in ts:
+                    ts.remove(stamp)
 
 
 def client_ip(request: Request) -> str:
-    """Hinter dem Cloudflare-Tunnel steht die echte Adresse in CF-Connecting-IP."""
-    return (request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")).strip()
+    """Hinter dem Cloudflare-Tunnel steht die echte Adresse in CF-Connecting-IP – aber nur einem bekannten Proxy glauben."""
+    peer = request.client.host if request.client else "?"
+    if peer in C.TRUSTED_PROXIES:
+        return (request.headers.get("cf-connecting-ip") or peer).strip()
+    return peer
 
 
 def is_https(request: Request) -> bool:
     return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+INLINE_TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
 PUBLIC = {"/login", "/setup", "/theme.css", "/logo.svg", "/favicon.ico"}
 
 # Hotaru-Palette (Stand bei der Einrichtung) – falls ~/.cache/hotaru/palette.json fehlt
@@ -214,13 +222,13 @@ def create_app(watch: bool = False) -> FastAPI:
     @app.post("/login")
     def login(request: Request, name: str = Form(...), passwort: str = Form(...)):
         ip = client_ip(request)
-        if throttle.blocked(ip, name):
+        stamp = throttle.attempt(ip, name)
+        if stamp is None:
             return RedirectResponse("/login?gesperrt=1", status_code=303)
         u = users.verify(name, passwort)
         if not u:
-            throttle.fail(ip, name)
             return RedirectResponse("/login?falsch=1", status_code=303)
-        throttle.ok(ip)
+        throttle.succeeded(ip, name, stamp)
         return _login_response(u, request)
 
     @app.get("/setup", response_class=HTMLResponse)
@@ -236,7 +244,8 @@ def create_app(watch: bool = False) -> FastAPI:
         try:  # das erste Konto bekommt die vorhandene Ablage (AKARI_ROOT) und ist Admin
             u = users.create(name, passwort, admin=True, root=C.ROOT, anzeigename=anzeigename)
         except ValueError as e:
-            return RedirectResponse(f"/setup?fehler={e}", status_code=303)
+            code = "name" if str(e).startswith("Benutzername") else "passwort"
+            return RedirectResponse(f"/setup?fehler={code}", status_code=303)
         prepare(u.root)
         start_watch(u.root)
         return _login_response(u, request)
@@ -254,7 +263,10 @@ def create_app(watch: bool = False) -> FastAPI:
         roles = ["base", "mantle", "surface", "overlay", "text", "subtext", "ember", "gold", "sand", "rose", "red", "sage",
                  "ash", "bronze"]
         css = ":root {\n" + "".join(f"  --{r}: {_hex(p.get(r, DEFAULT_PALETTE[r]))};\n" for r in roles)
-        glass = float(p.get("app_glass", 0.78)) if p.get("glass", True) else 1.0
+        try:
+            glass = float(p.get("app_glass", 0.78)) if p.get("glass", True) else 1.0
+        except (TypeError, ValueError):
+            glass = 0.78
         css += f"  --glass: {max(0.4, min(glass, 1.0))};\n}}\n"
         return Response(css, media_type="text/css", headers={"Cache-Control": "no-cache"})
 
@@ -364,7 +376,10 @@ def create_app(watch: bool = False) -> FastAPI:
         p = _path(relpath)
         if not p.is_file():
             raise HTTPException(404)
-        return FileResponse(p, content_disposition_type="inline")
+        # nur PDFs und Rasterbilder direkt anzeigen – HTML/SVG & Co. würden sonst als Skript in Akari laufen
+        inline = p.suffix.lower() in INLINE_TYPES
+        return FileResponse(p, filename=p.name, content_disposition_type="inline" if inline else "attachment",
+                            headers={"X-Content-Type-Options": "nosniff"})
 
     # ------------------------------------------------ Aktionen auf vorhandenen Dateien
     @app.post("/api/fill")

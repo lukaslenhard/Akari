@@ -19,10 +19,12 @@ import time
 from pathlib import Path
 
 from . import config as C
+from .jsonio import read_json, write_json
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
-_URL = re.compile(r"https://claude\.(?:ai|com)/oauth/authorize\?\S+")
-_TOKEN = re.compile(r"sk-ant-oat\d*-[A-Za-z0-9_\-]{20,}")
+# erst übernehmen, wenn danach ein Leerzeichen/Zeilenende kommt – sonst ist die Ausgabe evtl. noch unvollständig
+_URL = re.compile(r"https://claude\.(?:ai|com)/oauth/authorize\?\S+(?=\s)")
+_TOKEN = re.compile(r"sk-ant-oat\d*-[A-Za-z0-9_\-]{20,}(?=\s)")
 
 
 class LoginError(Exception):
@@ -34,22 +36,18 @@ def _file() -> Path:
     return C.DATA / "claude.json"
 
 
+_store_lock = threading.Lock()
+
+
 def _load() -> dict:
-    f = _file()
-    try:
-        return json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return read_json(_file())
 
 
-def _save(data: dict):
-    f = _file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
-    os.replace(tmp, f)
+def _update(**changes):
+    """Liest, ändert und schreibt claude.json unter einer Sperre – parallele Änderungen gehen nicht verloren."""
+    with _store_lock:
+        data = {k: v for k, v in (_load() | changes).items() if v is not None}
+        write_json(_file(), data, indent=None)
 
 
 def oauth_token() -> str | None:
@@ -64,13 +62,11 @@ def set_api_key(key: str):
     key = key.strip()
     if not key.startswith("sk-ant-") or len(key) < 30:
         raise LoginError("Das sieht nicht wie ein Claude-API-Key aus (beginnt mit sk-ant-)")
-    _save(_load() | {"api_key": key})
+    _update(api_key=key)
 
 
 def forget(which: str):
-    data = _load()
-    data.pop({"abo": "oauth_token", "api": "api_key"}[which], None)
-    _save(data)
+    _update(**{{"abo": "oauth_token", "api": "api_key"}[which]: None})
 
 
 def status() -> dict:
@@ -203,7 +199,7 @@ def finish(code: str) -> None:
             s.close(); _session = None
             raise LoginError("Anmeldung fehlgeschlagen" + (f": {msg[-1].strip()[:200]}" if msg else ""))
         s.close(); _session = None
-    _save(_load() | {"oauth_token": token, "oauth_seit": time.strftime("%Y-%m-%d")})
+    _update(oauth_token=token, oauth_seit=time.strftime("%Y-%m-%d"))
 
 
 def cancel():
