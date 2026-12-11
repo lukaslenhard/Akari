@@ -150,7 +150,8 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend au
 
 | Modul | Aufgabe |
 |---|---|
-| `web.py` | FastAPI-App: Anmeldung, Dateibaum, Uploads, Viewer, Konten, Claude verbinden |
+| `web.py` | FastAPI-App: Start, Anmelde-Middleware, bindet die Router ein |
+| `routes/` | Endpunkte: `auth`, `pages`, `accounts`, `claude`, `files`, `inbox`; gemeinsame Helfer in `common.py` |
 | `cli.py` | Kommandozeile `akari …` |
 | `pipeline.py` | Warteschlange und Worker-Thread, Ablauf pro Datei |
 | `claude_fill.py` | Ausfüllen über Abo (`claude -p`) oder API, Prüfrunden |
