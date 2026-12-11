@@ -45,7 +45,7 @@
   .drop button:hover { background: var(--surface); }
   .drop hr { border: 0; border-top: 1px solid var(--line); margin: 5px 2px; }
   /* ---------- Layout */
-  main { display: grid; grid-template-columns: 210px minmax(380px, 1fr) minmax(400px, 47%); height: calc(100vh - 50px); }
+  main { display: grid; grid-template-columns: 210px minmax(380px, 1fr) minmax(400px, 47%); grid-template-rows: minmax(0, 1fr); height: calc(100vh - 50px); }
   main.noview { grid-template-columns: 210px 1fr 0; }
   nav { overflow: auto; padding: 10px 8px; background: color-mix(in srgb, var(--mantle) calc(var(--glass) * 60%), transparent); border-right: 1px solid var(--line); }
   nav h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--subtext); margin: 6px 10px 6px; font-weight: 600; }
@@ -87,7 +87,7 @@
   @keyframes glow { 50% { box-shadow: 0 0 10px color-mix(in srgb, var(--ember) 55%, transparent); } }
   .empty { color: var(--subtext); padding: 40px 0; text-align: center; }
   /* ---------- Viewer */
-  aside#view { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; background: color-mix(in srgb, var(--base) 60%, transparent); }
+  aside#view { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; min-height: 0; background: color-mix(in srgb, var(--base) 60%, transparent); }
   #view .bar { display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
   #view .title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 120px; }
   .switch { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; font-size: 12.5px; }
@@ -97,7 +97,7 @@
   .switch input:checked + .tr { background: var(--sage); }
   .switch input:checked + .tr::after { left: 17px; background: var(--base); }
   .switch.dis { opacity: .4; cursor: default; }
-  #pages { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  #pages { flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
   #pages img { max-width: 100%; background: #fff; border-radius: 3px; box-shadow: 0 6px 24px rgba(0,0,0,.35); display: block; }
   #pages .lbl { font-size: 11.5px; color: var(--subtext); margin-top: -6px; }
   #pages .msg { color: var(--subtext); padding: 40px 10px; text-align: center; }
@@ -153,7 +153,7 @@
   .formgrid label { display: grid; gap: 3px; font-size: 11.5px; color: var(--subtext); }
   @media (max-width: 960px) {
     body { overflow: auto; }
-    main, main.noview { grid-template-columns: 1fr; height: auto; }
+    main, main.noview { grid-template-columns: 1fr; grid-template-rows: none; height: auto; }
     nav { border-right: 0; border-bottom: 1px solid var(--line); max-height: 28vh; }
     aside#view { position: fixed; inset: 0; z-index: 25; }
     main.noview aside#view { display: none; }
