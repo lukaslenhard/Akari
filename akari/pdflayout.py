@@ -25,17 +25,20 @@ def _merge(segs: set) -> list:
 
 def page_layout(page: pymupdf.Page) -> str:
     w, h = page.rect.width, page.rect.height
+    # get_text/get_drawings liefern ungedrehte Koordinaten → auf die angezeigte (gedrehte) Seite umrechnen,
+    # damit sie zu Seitenbild und Renderer passen
+    m = page.rotation_matrix
     out = [f"=== Seite {page.number + 1} (Breite {_f(w)} pt, Höhe {_f(h)} pt; Ursprung oben links, y wächst nach unten)"]
 
     lines, uruns, boxes = [], [], []
     for b in page.get_text("rawdict")["blocks"]:
         for ln in b.get("lines", []):
-            chars = [c for s in ln["spans"] for c in s["chars"]]
+            chars = [dict(c, bbox=tuple(pymupdf.Rect(c["bbox"]) * m)) for s in ln["spans"] for c in s["chars"]]
             text = "".join(c["c"] for c in chars)
             if not text.strip():
                 continue
             size = ln["spans"][0]["size"]
-            base = ln["spans"][0]["origin"][1]
+            base = (pymupdf.Point(ln["spans"][0]["origin"]) * m).y
             # Unterstrich-Läufe (Lückentext/Schreiblinien aus Zeichen)
             run = []
             for c in chars + [None]:
@@ -50,20 +53,20 @@ def page_layout(page: pymupdf.Page) -> str:
                     x0, y0, x1, y1 = c["bbox"]
                     boxes.append(((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0))
             shown = text.replace("_" * 5, "").strip() or "[Schreiblinie aus _]"
-            x0, y0, x1, y1 = ln["bbox"]
+            x0, y0, x1, y1 = pymupdf.Rect(ln["bbox"]) * m
             lines.append(f"T {_f(x0)},{_f(y0)},{_f(x1)},{_f(y1)} base={_f(base)} sz={size:.1f}: {shown[:160]}")
 
     hl, vl, rects = set(), set(), set()
     for dr in page.get_drawings():
         for it in dr["items"]:
             if it[0] == "l":
-                p1, p2 = it[1], it[2]
+                p1, p2 = it[1] * m, it[2] * m
                 if abs(p1.y - p2.y) < 1 and abs(p1.x - p2.x) > 3:
                     hl.add((round(p1.y), round(min(p1.x, p2.x)), round(max(p1.x, p2.x))))
                 elif abs(p1.x - p2.x) < 1 and abs(p1.y - p2.y) > 3:
                     vl.add((round(p1.x), round(min(p1.y, p2.y)), round(max(p1.y, p2.y))))
             elif it[0] == "re":
-                r = it[1]
+                r = it[1] * m
                 if r.height < 3 and r.width > 3:      # flaches Rechteck = waagerechte Linie (Word-Tabellen)
                     hl.add((round((r.y0 + r.y1) / 2), round(r.x0), round(r.x1)))
                 elif r.width < 3 and r.height > 3:    # schmales Rechteck = senkrechte Linie
@@ -74,7 +77,7 @@ def page_layout(page: pymupdf.Page) -> str:
                     else:
                         rects.add((round(r.x0), round(r.y0), round(r.x1), round(r.y1)))
             elif it[0] == "qu":
-                r = it[1].rect
+                r = it[1].rect * m
                 if r.width > 16 or r.height > 16:
                     rects.add((round(r.x0), round(r.y0), round(r.x1), round(r.y1)))
 
@@ -101,22 +104,21 @@ def page_layout(page: pymupdf.Page) -> str:
 
 def page_png(doc: pymupdf.Document, index: int, dpi: int = 100, grid: bool = True) -> bytes:
     """Seite als PNG; mit grid=True ein rotes 50-pt-Raster mit Koordinatenbeschriftung (in PDF-Punkten)."""
-    tmp = pymupdf.open()
-    tmp.insert_pdf(doc, from_page=index, to_page=index)
-    pg = tmp[0]
-    if grid:
-        w, h = pg.rect.width, pg.rect.height
-        sh = pg.new_shape()
-        for x in range(0, int(w) + 1, 50):
-            sh.draw_line((x, 0), (x, h))
-        for y in range(0, int(h) + 1, 50):
-            sh.draw_line((0, y), (w, y))
-        sh.finish(color=(1, 0, 0), width=0.3, stroke_opacity=0.45)
-        sh.commit()
-        for x in range(50, int(w), 100):
-            pg.insert_text((x + 1, 7), str(x), fontsize=6, color=(0.85, 0, 0))
-        for y in range(50, int(h), 50):
-            pg.insert_text((1, y - 1), str(y), fontsize=6, color=(0.85, 0, 0))
-    png = pg.get_pixmap(dpi=dpi).tobytes("png")
-    tmp.close()
-    return png
+    with pymupdf.open() as tmp:
+        tmp.insert_pdf(doc, from_page=index, to_page=index)
+        pg = tmp[0]
+        pg.remove_rotation()  # gleiche Koordinaten wie Layoutliste und Renderer
+        if grid:
+            w, h = pg.rect.width, pg.rect.height
+            sh = pg.new_shape()
+            for x in range(0, int(w) + 1, 50):
+                sh.draw_line((x, 0), (x, h))
+            for y in range(0, int(h) + 1, 50):
+                sh.draw_line((0, y), (w, y))
+            sh.finish(color=(1, 0, 0), width=0.3, stroke_opacity=0.45)
+            sh.commit()
+            for x in range(50, int(w), 100):
+                pg.insert_text((x + 1, 7), str(x), fontsize=6, color=(0.85, 0, 0))
+            for y in range(50, int(h), 50):
+                pg.insert_text((1, y - 1), str(y), fontsize=6, color=(0.85, 0, 0))
+        return pg.get_pixmap(dpi=dpi).tobytes("png")
