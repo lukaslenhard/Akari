@@ -1,6 +1,30 @@
 # Akari 灯
 
-Schulablage für Berufsschüler aus dem Hotaru-Universum: Akari (灯, „Licht“) ordnet Unterrichtsdateien nach **Fach und Thema** und füllt **Arbeitsblätter automatisch mit Claude aus** (Antworten in Blau, Lösungen ein- und ausblendbar). Mehrere Schüler melden sich an; jede Person hat ihre eigene Ablage.
+Schulablage für Berufsschüler aus dem Hotaru-Universum. Akari (灯, „Licht") sortiert Unterrichtsdateien nach **Fach und Thema** und füllt **Arbeitsblätter mit Claude aus**: Die Antworten erscheinen blau auf dem Original und lassen sich ein- und ausblenden. Mehrere Schüler können sich anmelden, jede Person hat ihre eigene Ablage.
+
+- [Schnellstart](#schnellstart)
+- [Ablage](#ablage)
+- [Oberfläche](#oberfläche)
+- [Ausfüllen mit Claude](#ausfüllen-mit-claude)
+- [Konten](#konten)
+- [Betrieb auf einem Server](#betrieb-auf-einem-server)
+- [Befehle](#befehle)
+- [Umgebungsvariablen](#umgebungsvariablen)
+- [Aufbau des Codes](#aufbau-des-codes)
+- [Entwicklung](#entwicklung)
+
+## Schnellstart
+
+Voraussetzungen: Python ≥ 3.11, LibreOffice (nur zum Umwandeln von Word-/ODF-Dateien), DejaVu-Schriften und entweder [Claude Code](https://claude.com/claude-code) (Abo) oder ein Anthropic-API-Key.
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/akari app            # Oberfläche im Browser + Ordner-Überwachung
+```
+
+Beim ersten Start unter http://localhost:8765/setup das erste Konto anlegen. Es wird Admin und bekommt die vorhandene Ablage (`AKARI_ROOT`, Standard `~/Dokumente/Berufsschule`).
+
+Als Benutzerdienst: `contrib/akari.service` nach `~/.config/systemd/user/` kopieren, den Pfad in `ExecStart` anpassen, dann `systemctl --user daemon-reload && systemctl --user enable --now akari`.
 
 ## Ablage
 
@@ -8,71 +32,138 @@ Schulablage für Berufsschüler aus dem Hotaru-Universum: Akari (灯, „Licht�
 <Fach>/NN_Thema/NN_Titel_ausgefuellt.pdf     ← ausgefülltes Arbeitsblatt
 <Fach>/NN_Thema/NN_Titel.pdf                 ← Skript, Material, offenes Blatt …
 <Fach>/Originale/NN_Thema/NN_Titel.pdf       ← leeres Original eines ausgefüllten Blatts
-Eingang/                                     ← einfach Dateien hineinlegen – werden automatisch einsortiert
+Eingang/                                     ← hier abgelegte Dateien werden automatisch einsortiert (nur mit Überwachung)
+.akari/                                      ← Zustand, Einstellungen, Journal
 ```
 
-- Ein Fach ist nur nach **Themen** (Unterrichtseinheiten) unterteilt. Die **Art** jeder Datei (Arbeitsblatt, Skript, Material) und das **Lehrjahr** eines Themas stehen in `.akari/state.json` und erscheinen in der Oberfläche als Markierung.
-- Namen sind einheitlich: `NN_` fortlaufend, Wörter mit `_`, ohne Sonderzeichen, Lehrerkürzel oder Versionen.
-- Ordner, die kein Fach sind (z. B. `Riedenburg`), stehen in `.akari/ablage.json` unter `ausgenommen` und werden nie angefasst.
+- Ein Fach ist nur in **Themen** (Unterrichtseinheiten) unterteilt. Die **Art** jeder Datei (Arbeitsblatt, Skript, Material) und das **Lehrjahr** eines Themas stehen in `.akari/state.json` und erscheinen in der Oberfläche als Markierung.
+- Namen folgen einem festen Schema: fortlaufend `NN_`, Wörter mit `_` verbunden, ohne Sonderzeichen, Lehrerkürzel oder Versionsangaben.
+- Ordner, die kein Fach sind, stehen in `.akari/ablage.json` unter `ausgenommen`. Akari fasst sie nie an.
+- Jede Verschiebung beim Neuordnen wird in `.akari/journal/` festgehalten und lässt sich rückgängig machen.
 
 ## Oberfläche
 
-- **＋ Dateien / Drag & Drop**: Dateien ins Fenster ziehen. Claude schlägt **Fach, Thema, Art und Titel** vor, und Akari zeigt, wo die Datei landet (`ITS › 06 IPv4 und Subnetting › 05_Subnetting_Übung.pdf`). Alles lässt sich ändern, auch ein neues Fach oder Thema mit Lehrjahr. Danach **Einordnen** oder **Ausfüllen** (einordnen und Lösungen eintragen lassen). ZIPs werden entpackt und einzeln angeboten.
-- **Fach → Themen**: jede Datei mit Art und Status, **Ausfüllen** für offene Arbeitsblätter und **✎** zum Ändern von Fach, Thema, Art oder Titel (Originale wandern mit).
-- **Viewer**: Seiten direkt im Browser, auch Word und LibreOffice. Bei ausgefüllten Blättern blendet der Schalter **Lösungen** die Antworten aus und zeigt das leere Original.
-- **Konten** (Menü oben rechts): Admins legen Schüler an und setzen Passwörter. Alle können ihr Passwort ändern.
-- **Design**: Farben und Logo kommen live aus Hotaru (`~/.cache/hotaru/palette.json`, `~/.config/hotaru/templates/logo.svg`). Ändert `hotaru-theme` die Palette, zieht Akari innerhalb von 30 s nach.
+- **＋ Dateien / Drag & Drop**: Dateien ins Fenster ziehen. Claude schlägt **Fach, Thema, Art und Titel** vor, und Akari zeigt das Ziel an, z. B. `ITS › 06 IPv4 und Subnetting › 05_Subnetting_Übung.pdf`. Alles lässt sich ändern, auch ein neues Fach oder ein neues Thema mit Lehrjahr anlegen. Danach **Einordnen** oder **Ausfüllen** (einordnen und Lösungen eintragen lassen).
+  - ZIPs werden entpackt und Ordner für Ordner einsortiert.
+  - Große Dateien werden in 32-MB-Stücken hochgeladen und passen so durch Proxys mit Größenlimit (z. B. 100 MB bei Cloudflare).
+- **Fach → Themen**: jede Datei mit Art und Status. **Ausfüllen** füllt offene Arbeitsblätter aus, **✎** ändert Fach, Thema, Art oder Titel. Die Originale werden mitverschoben.
+- **Viewer**: Seiten direkt im Browser, auch Word- und LibreOffice-Dateien. Bei ausgefüllten Blättern blendet der Schalter **Lösungen** die Antworten aus und zeigt das leere Original.
+- **Menü oben rechts**: Konten, Passwort ändern, Claude verbinden und Ausfüll-Weg wählen (die letzten beiden nur für Admins).
+- **Design**: Farben und Logo kommen live aus Hotaru (`~/.cache/hotaru/palette.json`, `~/.config/hotaru/templates/logo.svg`). Ändert `hotaru-theme` die Palette, übernimmt Akari sie innerhalb von 30 s.
+
+## Ausfüllen mit Claude
+
+| Weg | Wie | Kosten |
+|---|---|---|
+| **abo** | Claude Code headless (`claude -p`) | keine Zusatzkosten, zählt gegen die Grenzen des Abos |
+| **api** | Anthropic SDK | nach Verbrauch, grob 0,20–0,50 $ pro Blatt |
+| **auto** (Standard) | zuerst Abo, bei Problemen die API | – |
+
+Umschalten: in der Oberfläche (nur Admins) oder mit `akari backend abo|api|auto`. Die Einstellung gilt für alle Konten.
+
+**Claude verbinden** geht direkt in der Weboberfläche, auch ohne Shell auf dem Server:
+- *Abo*: Akari startet `claude setup-token`, zeigt den Anmeldelink, und man fügt den Code von claude.ai ein. Das Token gilt ein Jahr.
+- *API*: API-Key einfügen. Alternativ werden `ANTHROPIC_API_KEY` oder eine `ant auth login`-Anmeldung genutzt.
+
+Beides liegt in `AKARI_DATA/claude.json`, ist nur für den Dienstbenutzer lesbar und wird nie an den Browser zurückgegeben.
+
+Ablauf pro Blatt (`akari/claude_fill.py`):
+1. Seitenbilder mit Raster und eine genaue Layoutliste gehen an Claude.
+2. Claude liefert die Einträge als Structured Output.
+3. Akari legt die Einträge blau über das Original (`*_ausgefuellt.pdf`), das leere Original wandert nach `Originale/`.
+4. Bis zu 2 Prüfrunden: Claude kontrolliert die gerenderten Seiten.
 
 ## Konten
 
-- Das **erste Konto** legt man unter http://localhost:8765/setup an. Es wird Admin und bekommt die vorhandene Ablage (`AKARI_ROOT`, Standard `~/Dokumente/Berufsschule`).
-- Weitere Konten bekommen eine eigene leere Ablage unter `~/.local/share/akari/ablagen/<name>`.
-- Konten liegen in `~/.local/share/akari/users.json`, Passwörter nur als scrypt-Hash. Sitzungen sind signierte Cookies und werden ungültig, wenn sich das Passwort ändert.
-- Auf der Kommandozeile: `akari user list|add NAME [--admin] [--ablage PFAD]|passwd NAME|del NAME`. Das Passwort wird verdeckt abgefragt.
-- ⚠️ Alle Konten füllen über den Claude-Zugang dieses Rechners aus (Abo bzw. API-Konto des Admins).
+- Das erste Konto (über `/setup`) wird Admin und bekommt die Ablage `AKARI_ROOT`. Weitere Konten bekommen eine eigene leere Ablage unter `AKARI_ABLAGEN/<name>`.
+- Konten liegen in `AKARI_DATA/users.json`, Passwörter nur als scrypt-Hash. Sitzungen sind signierte Cookies (`AKARI_DATA/secret.key`) und werden ungültig, sobald sich das Passwort ändert.
+- Fehlgeschlagene Anmeldungen werden pro IP und Konto gebremst.
+- ⚠️ Alle Konten füllen über den Claude-Zugang dieser Installation aus.
 
-## Ausfüllen: Abo oder API
+## Betrieb auf einem Server
 
-| Backend | Wie | Kosten |
-|---|---|---|
-| **abo** | Claude Code headless (`claude -p`) | keine Extrakosten, zählt gegen die Abo-Grenzen |
-| **api** | Anthropic SDK (`ant auth login` oder API-Key) | nach Verbrauch, grob 0,20–0,50 $ pro Blatt |
-| **auto** (Standard) | erst Abo, bei Problemen die API | – |
-
-Umschalten (nur Admins) oben in der Oberfläche oder mit `akari backend abo|api|auto`. Gilt für alle Konten.
-
-Ablauf pro Blatt (`akari/claude_fill.py`):
-1. Seitenbilder mit Raster und exakte Layoutliste gehen an Claude.
-2. Claude liefert Einträge per Structured Output.
-3. Akari legt die Einträge blau über das Original.
-4. Bis zu 2 Prüfrunden mit den gerenderten Seiten.
-
-## Einrichtung
+`akari serve` ist die Variante für das Netzwerk: Anmeldung mit Konten, standardmäßig ohne Ordner-Überwachung.
 
 ```bash
-cd ~/Projekte/akari
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-cp contrib/akari.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now akari
-xdg-open http://localhost:8765/setup
+akari serve --host 0.0.0.0 --port 8765          # --watch: zusätzlich Eingang/ überwachen
 ```
+
+Beispiel für einen Systemdienst (`/etc/systemd/system/akari.service`) mit eigenem Benutzer `akari`:
+
+```ini
+[Service]
+User=akari
+Environment=AKARI_ROOT=/srv/akari/ablagen/<admin>
+Environment=AKARI_ABLAGEN=/srv/akari/ablagen
+Environment=TMPDIR=/srv/akari/tmp
+Environment=PATH=/home/akari/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/etc/akari.env
+ExecStart=/home/akari/akari/.venv/bin/akari serve --host 0.0.0.0 --port 8765
+Restart=on-failure
+```
+
+- **Hinter einem Reverse-Proxy oder Cloudflare Tunnel**: Akari setzt das Sitzungscookie als `Secure`, sobald die Anfrage per HTTPS kommt, und nimmt für die Login-Bremse die echte Client-IP aus `CF-Connecting-IP`.
+- **`TMPDIR`** sollte auf derselben Platte wie die Ablagen liegen, weil Uploads und entpackte ZIPs dort zwischengespeichert werden.
+- **Backup**: die Ablagen *und* `AKARI_DATA` (Konten, Sitzungsschlüssel, Claude-Zugang) sichern.
+- **Update**: `git pull` im Repo, dann `systemctl restart akari`. Nicht neu starten, während in der Oberfläche gerade eine Claude-Anmeldung (`setup-token`) läuft, sonst bricht sie ab.
 
 ## Befehle
 
 ```
-akari app | serve [--host H] [--watch] | watch
-akari fill DATEI… [--force]          akari scan [--all] [--dry]        akari status [-v]
-akari backend [auto|abo|api]         akari user …
-akari ordnen [FACH…] [--apply] [--undo [letzte|alle]]   ganzes Fach von Claude neu in Themen ordnen lassen
-akari umstellen [--apply]            alte Ablage (Lehrjahr-/Kategorie-Ordner) auf dieses Schema bringen
+akari app [--port P] [--no-browser]       lokale App: Oberfläche + Ordner-Überwachung
+akari serve [--host H] [--port P] [--watch]   Web-App mit Konten
+akari watch                               nur Ordner-Überwachung
+akari fill DATEI… [--force]               bestimmte Dateien ausfüllen
+akari scan [--all] [--dry]                alle neuen Dateien ausfüllen
+akari status [-v]                         Übersicht
+akari backend [auto|abo|api]              Ausfüll-Weg anzeigen oder setzen
+akari ordnen [FACH…] [--apply [--neu]] [--undo [letzte|alle]]
+                                          Fach von Claude neu in Themen ordnen lassen
+akari umstellen [--apply]                 alte Ablage (Lehrjahr-/Kategorie-Ordner) umstellen
+akari init                                vorhandene Dateien als Bestand merken
+akari user list|add NAME [--admin] [--ablage PFAD] [--anzeigename N]|passwd NAME|del NAME
 ```
 
-Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos), `--backend …`. Vor `ordnen --apply` und `umstellen --apply` den Dienst stoppen (`systemctl --user stop akari`). Alle Verschiebungen landen als Journal in `.akari/journal/` und lassen sich mit `akari ordnen --undo alle` zurücknehmen.
+Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend auto|abo|api` (nur für diesen Aufruf).
+
+`ordnen` und `umstellen` zeigen ohne `--apply` nur den Plan. Vor `--apply` den Dienst stoppen. `akari ordnen --undo alle` nimmt alle Verschiebungen zurück.
 
 ## Umgebungsvariablen
 
-`AKARI_ROOT` (Ablage des ersten Kontos), `AKARI_DATA` (Konten, Standard `~/.local/share/akari`), `AKARI_PALETTE`, `AKARI_BACKEND`, `AKARI_MODEL` (`claude-opus-5-5`), `AKARI_ABO_MODEL` (`opus`), `AKARI_EFFORT` (`high`), `AKARI_VERIFY_ROUNDS` (`2`), `AKARI_SESSION_DAYS` (`30`), `AKARI_ABLAGEN` (Ordner für die Ablagen neuer Konten, Standard `AKARI_DATA/ablagen`), `AKARI_MAX_UPLOAD_MB` (`1024`), `AKARI_MAX_UNZIP_MB` (`4096`).
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `AKARI_ROOT` | `~/Dokumente/Berufsschule` | Ablage des ersten Kontos |
+| `AKARI_DATA` | `~/.local/share/akari` | Konten, Sitzungsschlüssel, Einstellungen, Claude-Zugang |
+| `AKARI_ABLAGEN` | `AKARI_DATA/ablagen` | Ordner für die Ablagen neuer Konten |
+| `AKARI_BACKEND` | (Einstellung) | `auto`, `abo` oder `api`, überschreibt die Oberfläche |
+| `AKARI_CLAUDE_BIN` | `claude` aus dem `PATH` | Pfad zu Claude Code |
+| `AKARI_MODEL` | `claude-opus-5-5` | Modell für die API |
+| `AKARI_ABO_MODEL` | `opus` | Modell-Alias für Claude Code |
+| `AKARI_EFFORT` | `high` | `low` … `max` |
+| `AKARI_VERIFY_ROUNDS` | `2` | Prüfrunden pro Blatt |
+| `AKARI_SESSION_DAYS` | `30` | Gültigkeit einer Anmeldung |
+| `AKARI_MAX_UPLOAD_MB` | `1024` | Größe pro hochgeladener Datei |
+| `AKARI_MAX_UNZIP_MB` | `4096` | entpackter Inhalt pro ZIP (Schutz vor ZIP-Bomben) |
+| `AKARI_PALETTE` | `~/.cache/hotaru/palette.json` | Hotaru-Farben |
 
-## Tests
+## Aufbau des Codes
+
+| Modul | Aufgabe |
+|---|---|
+| `web.py` | FastAPI-App: Anmeldung, Dateibaum, Uploads, Viewer, Konten, Claude verbinden |
+| `cli.py` | Kommandozeile `akari …` |
+| `pipeline.py` | Warteschlange und Worker-Thread, Ablauf pro Datei |
+| `claude_fill.py` | Ausfüllen über Abo (`claude -p`) oder API, Prüfrunden |
+| `pdflayout.py`, `render.py` | Layout der Seiten auslesen, Antworten ins PDF zeichnen |
+| `organize.py` | Vorschläge für Fach/Thema/Titel, Ablegen, Neuordnen mit Journal |
+| `inbox.py` | Uploads (auch in Stücken) und ZIPs, Vorschau vor dem Ablegen |
+| `library.py` | Pfade, Zustand (`.akari/state.json`), Dateibaum, ZIP- und Office-Umwandlung |
+| `users.py`, `claude_login.py`, `settings.py` | Konten und Sitzungen, Claude-Zugang, Einstellungen |
+| `watch.py`, `migrate.py`, `naming.py`, `viewer.py` | Ordner-Überwachung, Umstellung alter Ablagen, Namensschema, Seitenansicht |
+
+Jede Anfrage und jeder Auftrag läuft in der Ablage des jeweiligen Kontos (`library.use_root`, eine ContextVar), so bleiben die Konten getrennt. Aufträge werden nacheinander von einem einzigen Worker abgearbeitet.
+
+## Entwicklung
 
 ```bash
 .venv/bin/python -m pytest -q
