@@ -2,9 +2,9 @@
 Außerdem: ein ganzes Fach einmalig neu ordnen (Plan → apply → undo)."""
 from __future__ import annotations
 
-import json
 import re
 import shutil
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -15,7 +15,10 @@ import pymupdf
 from . import config as C
 from . import library as L
 from .claude_fill import ask_json
+from .jsonio import read_json, write_json
 from .naming import ARTEN, EINGANG, clean, display, is_topic, next_number, nfc, number_of, numbered, strip_number
+
+_lock = threading.RLock()  # Nummernvergabe (ziel) und Verschieben gehören zusammen
 
 ART_TEXT = """Arten:
 - arbeitsblatt: enthält Aufgaben, Lücken, Tabellen oder Felder zum Bearbeiten (auch Lernsituationen und Skripte MIT Aufgaben)
@@ -251,6 +254,11 @@ def ablegen(p: Path, wahl: dict, log: Callable[[str], None] = print) -> Path:
     """Datei (oder Ordner) nach der Wahl {fach, thema, art, titel} umbenennen und verschieben – mit Originalen."""
     if wahl.get("art") not in ARTEN:
         raise ValueError("Art fehlt oder ist unbekannt")
+    with _lock:
+        return _ablegen(p, wahl, log)
+
+
+def _ablegen(p: Path, wahl: dict, log: Callable[[str], None]) -> Path:
     z = ziel(p, wahl)
     dest = z["pfad"]
     fach = z["thema_ordner"].parent
@@ -442,27 +450,68 @@ def _journal_dir() -> Path:
     return L.state_dir() / "journal"
 
 
-def apply(pl: dict, log: Callable[[str], None] = print, name: str | None = None) -> Path | None:
-    """Plan ausführen: erst alles in einen Zwischenordner, dann an die Zielorte. Journal für Undo."""
-    if not pl["moves"]:
-        return None
-    stage = L.state_dir() / f"ordnen-{time.strftime('%Y%m%d-%H%M%S')}"
-    stage.mkdir(parents=True)
+def _journal(j: Path, pl: dict, moves: list[list[str]], stage: Path | None):
+    write_json(j, {"fach": pl["fach"], "weitere": pl.get("weitere", []), "moves": moves,
+                   "stage": L.rel(stage) if stage else None}, private=False)
+
+
+def _stage_in(moves: list[tuple[Path, Path]], stage: Path) -> list[tuple[Path, Path, Path]]:
+    """Alles erst in den Zwischenordner (so stören sich Ketten und Tausch nicht) → [(quelle, zwischen, ziel)]."""
     staged = []
-    for i, (a, b) in enumerate(pl["moves"]):
-        src = L.safe_path(a)
+    for i, (src, dst) in enumerate(moves):
         tmp = stage / f"{i:04d}_{src.name}"
         shutil.move(str(src), tmp)
-        staged.append((tmp, L.safe_path(b), a, b))
-    done = []
-    for tmp, dst, a, b in staged:
+        staged.append((src, tmp, dst))
+    return staged
+
+
+def _rollback(staged: list[tuple[Path, Path, Path]], placed: dict[Path, Path]):
+    """Nach einem Fehler: alles an den Ausgangsort zurück – erst in den Zwischenordner, damit Ketten nicht kollidieren."""
+    for tmp, dst in placed.items():
         if dst.exists():
+            shutil.move(str(dst), tmp)
+    for src, tmp, _ in reversed(staged):
+        if tmp.exists():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), L.unique(src))
+
+
+def _move_staged(moves: list[tuple[Path, Path]], stage: Path) -> list[tuple[Path, Path]]:
+    """Verschieben über den Zwischenordner, nie überschreiben; bei Fehlern alles zurück. → [(quelle, tatsächliches ziel)]"""
+    stage.mkdir(parents=True)
+    staged: list[tuple[Path, Path, Path]] = []
+    placed: dict[Path, Path] = {}
+    try:
+        staged = _stage_in(moves, stage) if moves else []
+        for _, tmp, dst in staged:
             dst = L.unique(dst)
-            b = L.rel(dst)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(tmp), dst)
-        done.append([a, b])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), dst)
+            placed[tmp] = dst
+    except BaseException:
+        _rollback(staged or [(s, stage / f"{i:04d}_{s.name}", d) for i, (s, d) in enumerate(moves)], placed)
+        if not any(stage.iterdir()):
+            stage.rmdir()
+        raise
     stage.rmdir()
+    return [(src, placed[tmp]) for src, tmp, _ in staged]
+
+
+def apply(pl: dict, log: Callable[[str], None] = print, name: str | None = None) -> Path | None:
+    """Plan ausführen: erst alles in einen Zwischenordner, dann an die Zielorte. Journal (für Undo) vorher schreiben."""
+    if not pl["moves"]:
+        return None
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    stage = L.unique(L.state_dir() / f"ordnen-{stamp}")
+    j = L.unique(_journal_dir() / f"{name or 'ordnen'}-{stamp}-{clean(pl['fach'], 40)}.json")
+    _journal(j, pl, pl["moves"], stage)  # bricht der Prozess ab, findet undo die Dateien über das Journal
+    try:
+        moved = _move_staged([(L.safe_path(a), L.safe_path(b)) for a, b in pl["moves"]], stage)
+    except BaseException:
+        j.unlink(missing_ok=True)  # alles zurückgerollt – nichts rückgängig zu machen
+        raise
+    done = [[a, L.rel(dst)] for (a, _), (_, dst) in zip(pl["moves"], moved)]
+    _journal(j, pl, done, None)
     after_moves(done)
     state = L.State()
     for r, art in pl.get("arten", {}).items():
@@ -472,38 +521,38 @@ def apply(pl: dict, log: Callable[[str], None] = print, name: str | None = None)
         state.set_thema(r, lehrjahr=lj)
     for fr in {pl["fach"], *pl.get("weitere", [])}:
         _cleanup(L.root() / fr)
-    j = _journal_dir() / f"{name or 'ordnen'}-{time.strftime('%Y%m%d-%H%M%S')}-{clean(pl['fach'], 40)}.json"
-    j.parent.mkdir(parents=True, exist_ok=True)
-    j.write_text(json.dumps({"fach": pl["fach"], "weitere": pl.get("weitere", []), "moves": done},
-                            ensure_ascii=False, indent=1), encoding="utf-8")
     log(f"{len(done)} Verschiebungen – Journal: {L.rel(j)}")
     return j
 
 
 def _cleanup(d: Path):
-    if not d.is_dir():
-        return
-    for x in sorted((x for x in d.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
-        if not any(x.iterdir()) and x.name != C.ORIGINALE:
-            x.rmdir()
-    if not any(d.iterdir()) and d.parent == L.root() and d.name.endswith("Lehrjahr"):
-        d.rmdir()
+    L.prune_dirs(d, keep=frozenset({C.ORIGINALE}))
+    if d.is_dir() and d.parent == L.root() and d.name.endswith("Lehrjahr"):
+        L.prune_dirs(d, include_self=True)
 
 
 def undo(journal: Path, log: Callable[[str], None] = print):
-    data = json.loads(journal.read_text(encoding="utf-8"))
-    back = []
-    for a, b in reversed(data["moves"]):
-        src, dst = L.safe_path(b), L.safe_path(a)
+    data = read_json(journal)
+    stage = L.safe_path(data["stage"]) if data.get("stage") else None
+    moves = []
+    for i, (a, b) in enumerate(data["moves"]):
+        src = L.safe_path(b)
+        if not src.exists() and stage:  # Abbruch mitten in apply: Datei liegt noch im Zwischenordner
+            src = stage / f"{i:04d}_{Path(a).name}"
         if not src.exists():
             log(f"fehlt, übersprungen: {b}")
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), dst)
-        back.append([b, a])
+        moves.append((src, L.safe_path(a), b, a))
+    moved = _move_staged([(src, dst) for src, dst, _, _ in moves], L.unique(L.state_dir() / f"rueckgaengig-{time.strftime('%Y%m%d-%H%M%S')}"))
+    back = [[b, L.rel(dst)] for (_, _, b, _), (_, dst) in zip(moves, moved)]
+    for (_, _, _, a), (_, dst) in zip(moves, moved):
+        if L.rel(dst) != a:
+            log(f"{a} gibt es schon – zurückgelegt als {L.rel(dst)}")
     after_moves(back)
     for fr in {data["fach"], *data.get("weitere", [])}:
         _cleanup(L.root() / fr)
+    if stage and stage.is_dir():
+        L.prune_dirs(stage, include_self=True)
     journal.rename(journal.with_suffix(".rueckgaengig.json"))
     log(f"{len(back)} Verschiebungen rückgängig gemacht.")
 

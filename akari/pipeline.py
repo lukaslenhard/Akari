@@ -113,28 +113,36 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
 
     state.set(r, "in_arbeit")
     try:
-        src = L.convert_to_pdf(p) if suf in C.CONVERTIBLE else p
-        if suf in C.CONVERTIBLE:
-            log(f"{p.name} mit LibreOffice in PDF umgewandelt")
-        tmpdir = Path(tempfile.mkdtemp(prefix="akari-"))
-        tmp_dst = tmpdir / dst.name
-        result = (filler or Filler(log=log)).fill(str(src), str(tmp_dst), context=r)
-        cost = result.cost_usd()
-        cost_s = "Abo" if result.backend == "abo" else (f"{cost:.2f} $" if cost is not None else "?")
-        if not result.is_worksheet:
-            if not in_originale:
-                log("Kein Arbeitsblatt → als Skript markiert")
-            state.set(r, "kein_arbeitsblatt", result.reason, kosten=cost_s, art="skript")
-            return "kein_arbeitsblatt"
+        with tempfile.TemporaryDirectory(prefix="akari-") as td:  # Umwandlung + Zwischenergebnis, wird immer gelöscht
+            src = L.convert_to_pdf(p, Path(td) / "conv") if suf in C.CONVERTIBLE else p
+            if suf in C.CONVERTIBLE:
+                log(f"{p.name} mit LibreOffice in PDF umgewandelt")
+            tmp_dst = Path(td) / dst.name
+            result = (filler or Filler(log=log)).fill(str(src), str(tmp_dst), context=r)
+            cost = result.cost_usd()
+            cost_s = "Abo" if result.backend == "abo" else (f"{cost:.2f} $" if cost is not None else "?")
+            if not result.is_worksheet:
+                if not in_originale:
+                    log("Kein Arbeitsblatt → als Skript markiert")
+                state.set(r, "kein_arbeitsblatt", result.reason, kosten=cost_s, art="skript")
+                return "kein_arbeitsblatt"
 
-        if dst.exists():  # neu ausfüllen → alte Version sichern
-            bak = L.state_dir() / "backup" / time.strftime("%Y%m%d-%H%M%S") / L.rel(dst)
-            bak.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), bak)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(tmp_dst), dst)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        moved = None if in_originale else L.move_to_originale(p)
+            if dst.exists():  # neu ausfüllen → alte Version sichern
+                bak = L.state_dir() / "backup" / time.strftime("%Y%m%d-%H%M%S") / L.rel(dst)
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), bak)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp_dst), dst)
+
+        # Ab hier existiert die ausgefüllte Datei – Folgefehler dürfen sie nicht als „fehler“ markieren.
+        moved = None
+        if not in_originale:
+            try:
+                moved = L.move_to_originale(p)
+            except Exception as e:
+                log(f"Original konnte nicht nach Originale/ verschoben werden: {e}")
+        state.data["files"].pop(r, None)
+        state.set(L.rel(dst), "ausgefuellt", result.notes, kosten=cost_s, original=L.rel(moved or p), art="arbeitsblatt")
 
         spec = _spec_path(dst)
         spec.parent.mkdir(parents=True, exist_ok=True)
@@ -144,8 +152,6 @@ def fill_file(p: Path, log=print, force: bool = False, filler: Filler | None = N
             "pruefrunden": result.rounds, "renderer": result.problems,
             "items": [i.model_dump() for i in result.items], "appendix": [a.model_dump() for a in result.appendix],
         }, ensure_ascii=False, indent=1), encoding="utf-8")
-        state.data["files"].pop(r, None)
-        state.set(L.rel(dst), "ausgefuellt", result.notes, kosten=cost_s, original=L.rel(moved or p), art="arbeitsblatt")
         if on_move:
             on_move(dst)
         log(f"Fertig: {L.rel(dst)}" + (f" – Original → {L.rel(moved)}" if moved else "") + (" (über das Abo)" if cost_s == "Abo" else f" (≈ {cost_s})"))

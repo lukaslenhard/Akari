@@ -624,6 +624,7 @@ def test_login_bremse_und_secure_cookie(tmp_path, monkeypatch):
     from akari import config as C
     from akari.web import create_app
     monkeypatch.setattr(C, "ROOT", tmp_path / "ablage")
+    monkeypatch.setattr(C, "TRUSTED_PROXIES", {"testclient"})  # TestClient spielt den Cloudflare-Tunnel
     with TestClient(create_app(watch=False)) as c:
         r = c.post("/setup", data={"name": "lukas", "passwort": "akari-test-1"}, follow_redirects=False)
         assert "secure" not in r.headers["set-cookie"].lower()  # http im Heimnetz

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import uuid
 from pathlib import Path
 
 import pymupdf
@@ -50,7 +51,10 @@ def render(p: Path, page: int, width: int) -> Path:
             pg = d[page]
             zoom = width / pg.rect.width
             pix = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
-            tmp = out.with_suffix(".tmp")
-            pix.save(str(tmp), output="png")
-            tmp.replace(out)
+            tmp = out.with_suffix(f".{uuid.uuid4().hex}.tmp")  # eigener Name je Anfrage (parallele Aufrufe)
+            try:
+                pix.save(str(tmp), output="png")
+                tmp.replace(out)
+            finally:
+                tmp.unlink(missing_ok=True)
     return out

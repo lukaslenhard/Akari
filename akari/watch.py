@@ -20,7 +20,7 @@ class _Poke(FileSystemEventHandler):
         self.ev = ev
 
     def on_any_event(self, event):
-        if "/.akari" not in event.src_path and "/.ordnen-" not in event.src_path:
+        if "/.akari" not in event.src_path:
             self.ev.set()
 
 
@@ -44,7 +44,10 @@ class Watcher(threading.Thread):
             if self.ev.is_set() or time.time() - last > RESCAN_SECONDS or self.seen:
                 self.ev.clear()
                 last = time.time()
-                self.scan()
+                try:
+                    self.scan()
+                except Exception as e:  # ein Fehler darf die Überwachung nicht beenden
+                    self.log(f"Überwachung: Fehler beim Durchsuchen: {e}")
 
     def scan(self):
         with L.use_root(self.root):
@@ -67,11 +70,14 @@ class Watcher(threading.Thread):
                     sig, st_m, size = (st.st_size, st.st_mtime), st.st_mtime, st.st_size
             except FileNotFoundError:
                 continue
+            if size == 0:  # leere Datei/Ordner: erst beobachten, wenn Inhalt kommt (Ereignis oder Sicherheits-Scan)
+                self.seen.pop(r, None)
+                continue
             prev = self.seen.get(r)
             if prev != sig:
                 self.seen[r] = sig
                 continue
-            if now - st_m >= STABLE_SECONDS and size > 0:
+            if now - st_m >= STABLE_SECONDS:
                 self.log(f"Neue Datei erkannt: {r}")
                 self.worker.submit(p)
                 self.seen.pop(r, None)

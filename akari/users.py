@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import config as C
+from .jsonio import read_json, write_json
 
 _lock = threading.RLock()
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
@@ -38,17 +39,13 @@ def _file() -> Path:
 
 
 def _load() -> dict:
-    f = _file()
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"users": {}}
+    return read_json(_file(), {"users": {}})
 
 
 def _save(data: dict):
     C.DATA.mkdir(parents=True, exist_ok=True)
     os.chmod(C.DATA, 0o700)
-    tmp = _file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(_file())
+    write_json(_file(), data)
 
 
 def _secret() -> bytes:
@@ -72,6 +69,16 @@ def _to_user(name: str, u: dict) -> User:
 def default_root(name: str) -> Path:
     base = Path(C.ABLAGEN).expanduser() if C.ABLAGEN else C.DATA / "ablagen"
     return base / name
+
+
+def _free_root(name: str) -> Path:
+    """Eigener Ordner für ein neues Konto – nie die liegengebliebene Ablage eines gelöschten Kontos."""
+    base = default_root(name)
+    root, n = base, 1
+    while root.exists() and any(root.iterdir()):
+        n += 1
+        root = base.with_name(f"{base.name}-{n}")
+    return root
 
 
 def check_name(name: str) -> str:
@@ -106,7 +113,7 @@ def create(name: str, pw: str, admin: bool = False, root: Path | None = None, an
         data = _load()
         if name in data["users"]:
             raise ValueError(f"„{name}“ gibt es schon")
-        root = Path(root).expanduser().resolve() if root else default_root(name)
+        root = Path(root).expanduser().resolve() if root else _free_root(name)
         if any(Path(u["root"]) == root for u in data["users"].values()):
             raise ValueError("Diese Ablage gehört schon einem anderen Konto")
         root.mkdir(parents=True, exist_ok=True)

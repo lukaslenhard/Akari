@@ -7,6 +7,8 @@ import shutil
 from pathlib import Path
 
 from . import config as C
+from . import jsonio as J
+from .jsonio import read_json
 
 CHOICES = ("auto", "abo", "api")
 
@@ -16,8 +18,7 @@ def _file() -> Path:
 
 
 def load() -> dict:
-    f = _file()
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    return read_json(_file())
 
 
 def get_backend() -> str:
@@ -28,10 +29,7 @@ def get_backend() -> str:
 def set_backend(value: str):
     if value not in CHOICES:
         raise ValueError(f"unbekannt: {value} (erlaubt: {', '.join(CHOICES)})")
-    data = load() | {"backend": value}
-    f = _file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    J.write_json(_file(), load() | {"backend": value}, private=False)
 
 
 def abo_available() -> bool:

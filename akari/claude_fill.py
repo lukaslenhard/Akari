@@ -129,6 +129,16 @@ class FillResult:
     backend: str = "api"
     usage: dict = field(default_factory=lambda: {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
 
+    def add_usage(self, u):
+        """Token-Verbrauch addieren – u ist das Usage-Objekt der API oder das usage-Dict von Claude Code."""
+        for k, src in (("input", "input_tokens"), ("output", "output_tokens"),
+                       ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens")):
+            self.usage[k] += (u.get(src) if isinstance(u, dict) else getattr(u, src, None)) or 0
+
+    def set_answers(self, data: dict):
+        self.items = [Item(**it) for it in data["items"]]
+        self.appendix = [Appendix(**a) for a in data["appendix"]]
+
     def cost_usd(self) -> float | None:
         if self.backend != "api":
             return None
@@ -189,16 +199,14 @@ class ApiBackend:
             raise FillError(f"Claude-API-Fehler {e.status_code}: {e.message}") from e
         except anthropic.APIConnectionError as e:
             raise FillError("Keine Verbindung zur Claude-API") from e
+        except anthropic.APIError as e:  # z. B. Fehler-Event mitten im Stream
+            raise FillError(f"Claude-API-Fehler: {e.message}") from e
         except TypeError as e:
             if "authentication" in str(e):
                 raise FillError("Keine Claude-API-Zugangsdaten: `ant auth login` ausführen oder ANTHROPIC_API_KEY setzen") from e
             raise
 
-        u = msg.usage
-        result.usage["input"] += u.input_tokens or 0
-        result.usage["output"] += u.output_tokens or 0
-        result.usage["cache_read"] += u.cache_read_input_tokens or 0
-        result.usage["cache_write"] += u.cache_creation_input_tokens or 0
+        result.add_usage(msg.usage)
         if msg.stop_reason == "refusal":
             raise FillError("Claude hat das Ausfüllen abgelehnt"
                             + (f" ({msg.stop_details.explanation})" if msg.stop_details else ""))
@@ -278,11 +286,7 @@ class AboBackend:
         if d.get("is_error") or d.get("subtype") != "success" or d.get("structured_output") is None:
             raise FillError("Claude Code: " + str(d.get("result") or d.get("subtype") or "unbekannter Fehler")[:300])
         self.session = d.get("session_id") or self.session
-        u = d.get("usage") or {}
-        result.usage["input"] += u.get("input_tokens", 0)
-        result.usage["output"] += u.get("output_tokens", 0)
-        result.usage["cache_read"] += u.get("cache_read_input_tokens", 0)
-        result.usage["cache_write"] += u.get("cache_creation_input_tokens", 0)
+        result.add_usage(d.get("usage") or {})
         return d["structured_output"]
 
     def plan(self, pages: list[tuple[str, bytes]], context: str, result: FillResult) -> dict:
@@ -327,17 +331,16 @@ class Filler:
         return ApiBackend(self.client) if name == "api" else AboBackend()
 
     def fill(self, src: str, dst: str, context: str) -> FillResult:
-        doc = pymupdf.open(src)
-        n = len(doc)
-        if n > MAX_PAGES:
-            raise FillError(f"{n} Seiten – zu lang für einen Durchgang (max. {MAX_PAGES})")
-        dpi = _dpi(n)
-        self.log(f"Analysiere {n} Seite(n) …")
-        pages = [(page_layout(doc[i]), page_png(doc, i, dpi)) for i in range(n)]
-        doc.close()
+        with pymupdf.open(src) as doc:
+            n = len(doc)
+            if n > MAX_PAGES:
+                raise FillError(f"{n} Seiten – zu lang für einen Durchgang (max. {MAX_PAGES})")
+            dpi = _dpi(n)
+            self.log(f"Analysiere {n} Seite(n) …")
+            pages = [(page_layout(doc[i]), page_png(doc, i, dpi)) for i in range(n)]
         for k, name in enumerate(self.order):
             backend = None
-            try:
+            try:  # FillError kommt nur aus der Planung – Prüfrunden-Fehler fängt _fill_with selbst ab
                 backend = self._make(name)
                 return self._fill_with(backend, pages, n, dpi, src, dst, context)
             except FillError as e:
@@ -364,26 +367,32 @@ class Filler:
         if not result.is_worksheet:
             self.log(f"Kein Arbeitsblatt: {result.reason}")
             return result
-        result.items = [Item(**it) for it in data["items"]]
-        result.appendix = [Appendix(**a) for a in data["appendix"]]
+        result.set_answers(data)
         self.log(f"{len(result.items)} Einträge, {len(result.appendix)} Lösungsblatt-Abschnitt(e) – rendere …")
         result.problems = render(src, dst, result.items, result.appendix)
 
         for rnd in range(1, C.VERIFY_ROUNDS + 1):
-            filled = pymupdf.open(dst)
-            idxs = sorted({it.page - 1 for it in result.items if 1 <= it.page <= n} | set(range(n, len(filled))))
-            review = [(f"Seite {i + 1}" + (" (Lösungsblatt)" if i >= n else ""), page_png(filled, i, dpi)) for i in idxs[:40]]
-            filled.close()
+            with pymupdf.open(dst) as filled:
+                idxs = sorted({it.page - 1 for it in result.items if 1 <= it.page <= n} | set(range(n, len(filled))))
+                review = [(f"Seite {i + 1}" + (" (Lösungsblatt)" if i >= n else ""), page_png(filled, i, dpi))
+                          for i in idxs[:40]]
             probs = ("Der Renderer meldet: " + "; ".join(result.problems)) if result.problems else ""
             self.log(f"Prüfrunde {rnd}: Claude kontrolliert das Ergebnis …")
-            data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
+            try:
+                data = backend.review(review, REVIEW_PROMPT.format(probs=probs), result)
+            except FillError as e:  # fertiges Ergebnis behalten statt mit dem nächsten Backend neu zu bezahlen
+                self.log(f"Prüfrunde {rnd} fehlgeschlagen ({e}) – behalte das bisherige Ergebnis")
+                result.notes = (result.notes + " " if result.notes else "") + f"(Prüfung abgebrochen: {e})"
+                break
             result.rounds = rnd
             if data["all_ok"]:
                 self.log("Prüfung bestanden.")
                 break
             self.log("Korrekturen: " + "; ".join(data["problems"])[:300])
-            result.items = [Item(**it) for it in data["items"]]
-            result.appendix = [Appendix(**a) for a in data["appendix"]]
+            if not data["items"]:  # leere Korrekturliste würde alle Antworten löschen
+                self.log("Korrektur ohne Einträge – behalte die bisherigen Antworten")
+                break
+            result.set_answers(data)
             if data["notes"]:
                 result.notes = data["notes"]
             result.problems = render(src, dst, result.items, result.appendix)
