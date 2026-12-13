@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import anthropic
+import httpx
 import pymupdf
 
 from pathlib import Path
@@ -124,6 +125,21 @@ class FillError(RuntimeError):
     pass
 
 
+class RetryableFillError(FillError):
+    """Vorübergehend: keine Verbindung, Server überlastet, Rate-Limit – später automatisch erneut versuchen."""
+
+
+# Meldungen von Claude Code, die auf Netz-/Serverprobleme hindeuten
+_NET_HINTS = ("connection error", "unable to connect", "network", "fetch failed", "econnrefused", "econnreset",
+              "enotfound", "eai_again", "etimedout", "socket hang up", "timed out", "timeout", "overloaded",
+              "api error: 5", "internal server error", "service unavailable", "bad gateway")
+
+
+def _net_problem(msg: str) -> bool:
+    m = msg.lower()
+    return any(h in m for h in _NET_HINTS) and "usage limit" not in m
+
+
 @dataclass
 class FillResult:
     is_worksheet: bool
@@ -133,6 +149,7 @@ class FillResult:
     notes: str = ""
     problems: list[str] = field(default_factory=list)
     rounds: int = 0
+    unverified: str = ""  # Grund, falls eine Prüfrunde abgebrochen ist (Ergebnis trotzdem gespeichert)
     backend: str = "api"
     usage: dict = field(default_factory=lambda: {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
 
@@ -228,13 +245,14 @@ class ApiBackend:
         except anthropic.PermissionDeniedError as e:
             raise FillError(f"Claude-API: keine Berechtigung ({e.message})") from e
         except anthropic.RateLimitError as e:
-            raise FillError("Claude-API: Rate-Limit erreicht, später erneut versuchen") from e
+            raise RetryableFillError("Claude-API: Rate-Limit erreicht") from e
         except anthropic.BadRequestError as e:
             raise FillError(f"Claude-API lehnt die Anfrage ab: {e.message}") from e
         except anthropic.APIStatusError as e:
-            raise FillError(f"Claude-API-Fehler {e.status_code}: {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise FillError("Keine Verbindung zur Claude-API") from e
+            cls = RetryableFillError if e.status_code >= 500 else FillError
+            raise cls(f"Claude-API-Fehler {e.status_code}: {e.message}") from e
+        except (anthropic.APIConnectionError, httpx.TransportError) as e:  # auch Abbruch mitten im Stream
+            raise RetryableFillError("Keine Verbindung zur Claude-API") from e
         except anthropic.APIError as e:  # z. B. Fehler-Event mitten im Stream
             raise FillError(f"Claude-API-Fehler: {e.message}") from e
         except TypeError as e:
@@ -263,9 +281,12 @@ class ApiBackend:
         self.messages = [{"role": "user", "content": _content(pages, prompt)}]  # neuer Kontext ohne Plan-Bilder
         return self._call(REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
+        for name, text in (files or {}).items():
+            prompt += f'\n\n<datei name="{name}">\n{text}\n</datei>'
         self.messages = [{"role": "user", "content": prompt}]
-        return self._call(schema, result, effort=effort, system=ASK_SYSTEM)
+        return self._call(schema, result, effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         pass
@@ -303,7 +324,10 @@ class AboBackend:
             p = subprocess.run(cmd, input=msg + "\n", cwd=self.dir, env=env, capture_output=True, text=True,
                                timeout=1800)
         except subprocess.TimeoutExpired as e:
-            raise FillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
+            raise RetryableFillError("Claude Code hat nach 30 Minuten nicht geantwortet") from e
+
+        def fail(msg: str):
+            raise (RetryableFillError if _net_problem(msg) else FillError)("Claude Code: " + msg[:300])
         d = None
         for line in (p.stdout or "").splitlines():
             try:
@@ -313,9 +337,9 @@ class AboBackend:
             if isinstance(ev, dict) and ev.get("type") == "result":
                 d = ev
         if d is None:
-            raise FillError("Claude Code: " + ((p.stderr or p.stdout or "").strip()[:300] or f"Exit-Code {p.returncode}"))
+            fail((p.stderr or p.stdout or "").strip() or f"Exit-Code {p.returncode}")
         if d.get("is_error") or d.get("subtype") != "success" or d.get("structured_output") is None:
-            raise FillError("Claude Code: " + str(d.get("result") or d.get("subtype") or "unbekannter Fehler")[:300])
+            fail(str(d.get("result") or d.get("subtype") or "unbekannter Fehler"))
         result.add_usage(d.get("usage") or {})
         return d["structured_output"]
 
@@ -325,8 +349,12 @@ class AboBackend:
     def review(self, pages: list[tuple[str, bytes]], prompt: str, result: FillResult) -> dict:
         return self._run(_content(pages, prompt), REVIEW_SCHEMA, result, effort=C.REVIEW_EFFORT)
 
-    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult) -> dict:
-        return self._run(prompt, schema, result, effort=effort, system=ASK_SYSTEM)
+    def ask(self, prompt: str, schema: dict, effort: str, result: FillResult, files: dict[str, str] | None = None,
+            system: str = "") -> dict:
+        # Material geht wie bei der API im Text mit (per stdin, keine Grenze für Kommandozeilen-Argumente)
+        for name, text in (files or {}).items():
+            prompt += f'\n\n<datei name="{name}">\n{text}\n</datei>'
+        return self._run(prompt, schema, result, effort=effort, system=system or ASK_SYSTEM)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -352,16 +380,21 @@ class Filler:
             dpi = _dpi(n)
             self.log(f"Analysiere {n} Seite(n) …")
             pages = [(page_layout(doc[i]), page_png(doc, i, dpi)) for i in range(n)]
+        net = None  # erster Verbindungsfehler – entscheidet, ob später automatisch neu versucht wird
         for k, name in enumerate(self.order):
             backend = None
             try:  # FillError kommt nur aus der Planung – Prüfrunden-Fehler fängt _fill_with selbst ab
                 backend = self._make(name)
                 return self._fill_with(backend, pages, n, dpi, src, dst, context)
             except FillError as e:
+                if isinstance(e, RetryableFillError) and net is None:
+                    net = e
                 if k + 1 < len(self.order):
                     nxt = self._make_label(self.order[k + 1])
                     self.log(f"{backend.label if backend else name} fehlgeschlagen ({e}) – versuche {nxt} …")
                     continue
+                if net is not None and not isinstance(e, RetryableFillError):
+                    raise RetryableFillError(f"{net} (danach: {e})") from e
                 raise
             finally:
                 if backend:
@@ -397,9 +430,9 @@ class Filler:
             self.log(f"Prüfrunde {rnd}: Claude kontrolliert das Ergebnis …")
             try:
                 data = backend.review(review, REVIEW_PROMPT.format(probs=probs, items=result.item_list()), result)
-            except FillError as e:  # fertiges Ergebnis behalten statt mit dem nächsten Backend neu zu bezahlen
-                self.log(f"Prüfrunde {rnd} fehlgeschlagen ({e}) – behalte das bisherige Ergebnis")
-                result.notes = (result.notes + " " if result.notes else "") + f"(Prüfung abgebrochen: {e})"
+            except FillError as e:  # Antworten sind schon fertig gerendert – nicht wegwerfen
+                result.unverified = str(e)
+                self.log(f"Prüfrunde {rnd} abgebrochen ({e}) – Ergebnis wird ungeprüft gespeichert.")
                 break
             result.rounds = rnd
             if data["all_ok"]:
@@ -414,18 +447,30 @@ class Filler:
 
 
 def ask_json(prompt: str, schema: dict, log: Callable[[str], None] = print, effort: str = "medium",
-             backend: str | None = None, client: anthropic.Anthropic | None = None) -> dict:
-    """Reine Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen)."""
+             backend: str | None = None, client: anthropic.Anthropic | None = None,
+             files: dict[str, str] | None = None, system: str = "", usage: dict | None = None) -> dict:
+    """Text-Frage mit JSON-Antwort über das eingestellte Backend (mit Rückfall wie beim Ausfüllen).
+
+    files: zusätzliche Texte (Name → Inhalt); usage: wird mit backend/Token/Kosten befüllt."""
     order = ["api"] if client is not None else settings.backend_order(backend)
+    net = None
     for k, name in enumerate(order):
         b = None
         try:
             b = ApiBackend(client) if name == "api" else AboBackend()
-            return b.ask(prompt, schema, effort, FillResult(is_worksheet=False, reason="", backend=name))
+            res = FillResult(is_worksheet=False, reason="", backend=name)
+            out = b.ask(prompt, schema, effort, res, files=files, system=system)
+            if usage is not None:
+                usage.update(backend=name, tokens=res.usage, kosten=res.cost_usd())
+            return out
         except FillError as e:
+            if isinstance(e, RetryableFillError) and net is None:
+                net = e
             if k + 1 < len(order):
                 log(f"{name} fehlgeschlagen ({e}) – versuche {order[k + 1]} …")
                 continue
+            if net is not None and not isinstance(e, RetryableFillError):
+                raise RetryableFillError(f"{net} (danach: {e})") from e
             raise
         finally:
             if b:

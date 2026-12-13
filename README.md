@@ -73,6 +73,23 @@ Ablauf pro Blatt (`akari/claude_fill.py`):
 3. Akari legt die Einträge blau über das Original (`*_ausgefuellt.pdf`), das leere Original wandert nach `Originale/`.
 4. Eine Prüfrunde (mittlerer Effort, ohne den Plan-Kontext): Claude sieht nur die gerenderten Seiten mit Einträgen und meldet Korrekturen für einzelne Einträge.
 
+### Löschen
+
+🗑 auf jeder Kachel/Zeile oder „Löschen“ im Viewer legt den Eintrag in den Papierkorb `.akari/papierkorb/` – bei ausgefüllten Arbeitsblättern zusammen mit dem leeren Original. Direkt danach bietet Akari „Rückgängig“ an; sonst liegen die Dateien im Papierkorb unter ihrem alten Pfad. Ganze Fächer lassen sich so nicht löschen.
+
+### Zusammenfassungen
+
+- **✦ Zusammenfassen** im Kopf jedes Themas: Claude liest alle Dateien des Themas (bei Arbeitsblättern die ausgefüllte Version mit Lösungen) und erstellt ein Lern-PDF mit Überblick, Kernaussagen, Fachbegriffen, Merksätzen und Übungsfragen. Es liegt als Skript im Thema (`NN_Zusammenfassung.pdf`).
+- **✦ Fach zusammenfassen** neben dem Fachnamen: Gesamtzusammenfassung aus den Themen-Zusammenfassungen (bzw. den Dateien, wo es noch keine gibt), abgelegt in `00_Zusammenfassung/`.
+- Läuft im Hintergrund unter „Aufträge“, über dasselbe Backend wie das Ausfüllen (Abo oder API). Neu erstellen sichert die alte Version in `.akari/backup/`. Nur lesbarer Text geht an Claude – reine Scans werden übersprungen.
+
+### Wenn das Internet abbricht
+
+- Das Original bleibt immer unverändert; das ausgefüllte PDF entsteht erst in einem temporären Ordner und wird nur bei Erfolg abgelegt.
+- Bricht die Verbindung **während einer Prüfrunde** ab, sind die Antworten schon fertig: Akari speichert das Blatt trotzdem, mit dem Hinweis „⚠ Nicht geprüft“. Bei Bedarf „Neu ausfüllen“.
+- Bei **Verbindungsfehlern, Serverüberlastung oder Rate-Limit** steht die Datei auf „Fehler – neuer Versuch um HH:MM“ und wird automatisch erneut versucht (nach 2, 5, 10, 20, 30, 60 Minuten; `AKARI_RETRY_MINUTES`). Andere Fehler (Anmeldung, Abo-Grenze, abgelehnte Anfrage) werden nicht automatisch wiederholt.
+- Geplante Neuversuche überleben keinen Neustart des Dienstes; dann „Ausfüllen“ klicken oder `akari scan`.
+
 ## Konten
 
 - Das erste Konto (über `/setup`) wird Admin und bekommt die Ablage `AKARI_ROOT`. Weitere Konten bekommen eine eigene leere Ablage unter `AKARI_ABLAGEN/<name>`.
@@ -142,6 +159,7 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend au
 | `AKARI_EFFORT` | `high` | `low` … `max` |
 | `AKARI_REVIEW_EFFORT` | `medium` | Effort der Prüfrunde |
 | `AKARI_VERIFY_ROUNDS` | `1` | Prüfrunden pro Blatt |
+| `AKARI_RETRY_MINUTES` | `2,5,10,20,30,60` | Wartezeiten für automatische Neuversuche nach Verbindungsfehlern |
 | `AKARI_SESSION_DAYS` | `30` | Gültigkeit einer Anmeldung |
 | `AKARI_MAX_UPLOAD_MB` | `1024` | Größe pro hochgeladener Datei |
 | `AKARI_MAX_UNZIP_MB` | `4096` | entpackter Inhalt pro ZIP (Schutz vor ZIP-Bomben) |

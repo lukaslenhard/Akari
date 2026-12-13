@@ -328,6 +328,17 @@ class State:
             self.data["themen"].setdefault(relpath, {}).update(values)
             self.save()
 
+    def files(self) -> dict[str, dict]:
+        """Kopie aller Datei-Einträge (zum Durchgehen, während sich der Stand ändert)."""
+        with _lock:
+            return dict(self.data["files"])
+
+    def set_many(self, entries: dict[str, dict]):
+        """Gespeicherte Einträge unverändert zurückschreiben (z. B. aus dem Papierkorb)."""
+        with _lock:
+            self.data["files"].update(entries)
+            self.save()
+
     def pop(self, relpath: str) -> dict | None:
         with _lock:
             v = self.data["files"].pop(relpath, None)
@@ -424,7 +435,7 @@ def _entry(p: Path, state: State, busy: set[str]) -> dict:
     return {"name": display(p.name if is_dir else p.stem), "nr": number_of(p.name), "rel": r, "art": art_of(p, state),
             "typ": "ordner" if is_dir else p.suffix.lower().lstrip("."), "filled": None, "original": None,
             "status": "in_arbeit" if r in busy else st.get("status", "neu"), "note": st.get("note", ""),
-            "kosten": st.get("kosten", ""), "anzahl": sum(1 for f in p.rglob("*") if f.is_file()) if is_dir else None,
+            "kosten": st.get("kosten", ""), "zusammenfassung": bool(st.get("zusammenfassung")), "anzahl": sum(1 for f in p.rglob("*") if f.is_file()) if is_dir else None,
             "viewable": (not is_dir) and p.suffix.lower() in VIEWABLE,
             "fillable": (not is_dir) and p.suffix.lower() in C.FILLABLE | C.CONVERTIBLE}
 

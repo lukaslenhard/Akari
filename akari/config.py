@@ -12,6 +12,8 @@ MODEL = os.environ.get("AKARI_MODEL", "claude-opus-5-5")
 EFFORT = os.environ.get("AKARI_EFFORT", "high")  # low | medium | high | xhigh | max
 REVIEW_EFFORT = os.environ.get("AKARI_REVIEW_EFFORT", "medium")  # Prüfrunde braucht weniger Nachdenken als der Plan
 VERIFY_ROUNDS = int(os.environ.get("AKARI_VERIFY_ROUNDS", "1"))
+# Wartezeiten (Minuten) für automatische Neuversuche nach Verbindungsfehlern
+RETRY_MINUTES = [float(x) for x in os.environ.get("AKARI_RETRY_MINUTES", "2,5,10,20,30,60").split(",") if x.strip()]
 DATA = Path(os.environ.get("AKARI_DATA", "~/.local/share/akari")).expanduser().resolve()  # Konten, Sitzungsschlüssel, Einstellungen
 PALETTE = Path(os.environ.get("AKARI_PALETTE", "~/.cache/hotaru/palette.json")).expanduser()  # Hotaru-Farben (live)
 SESSION_DAYS = int(os.environ.get("AKARI_SESSION_DAYS", "30"))

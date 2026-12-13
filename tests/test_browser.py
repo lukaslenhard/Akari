@@ -87,10 +87,15 @@ def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
 
     # Dateibaum
     page.wait_for_selector("#nav button:has-text('ITS')")
-    page.wait_for_selector("#list .row:has-text('Viele Seiten')")
+    # Kachel-Ansicht ist Standard: Kachel mit Vorschaubild der ersten Seite
+    tile = "#list .tile:has-text('Viele Seiten')"
+    page.wait_for_selector(tile)
+    img = page.locator(tile + " .pv img")
+    img.wait_for()
+    page.wait_for_function("i => i.complete && i.naturalWidth > 0", arg=img.element_handle())
 
     # Viewer: lange PDF öffnen und scrollen
-    page.click("#list .row:has-text('Viele Seiten')")
+    page.click(tile)
     page.wait_for_selector("#pages img")
     page.wait_for_function("document.querySelectorAll('#pages img').length === 5")
     m = page.evaluate("""() => { const p = document.getElementById('pages'), v = document.getElementById('view');
@@ -100,6 +105,22 @@ def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
     assert m["top"] > 0, m
     assert m["view"] <= m["win"], m
     page.click("#vClose")
+
+    # Löschen über die Kachel, dann Rückgängig
+    page.once("dialog", lambda d: d.accept())
+    page.hover(tile)
+    page.click(tile + " .del")
+    page.wait_for_selector(tile, state="detached")
+    assert not (root / "ITS" / "01_OSI" / "02_Viele_Seiten.pdf").exists()
+    page.click("#toast button:has-text('Rückgängig')")
+    page.wait_for_selector(tile)
+    assert (root / "ITS" / "01_OSI" / "02_Viele_Seiten.pdf").exists()
+
+    # Umschalten auf die Liste (wird gemerkt)
+    page.click(".vtoggle button:has-text('Liste')")
+    page.wait_for_selector("#list .row:has-text('Viele Seiten')")
+    page.reload()
+    page.wait_for_selector("#list .row:has-text('Viele Seiten')")
 
     # Upload mit automatischem Einsortieren
     src = tmp_path / "Upload Blatt.pdf"
