@@ -6,6 +6,8 @@ const ICON = { pdf: "📄", doc: "📝", docx: "📝", odt: "📝", rtf: "📝",
 let ARTEN = { arbeitsblatt: "Arbeitsblatt", skript: "Skript", material: "Material" };
 let ME = null, data = null, sel = localStorage.getItem("ak_sel"), search = "";
 let closed = new Set(JSON.parse(localStorage.getItem("ak_closed") || "[]"));
+let layout = localStorage.getItem("ak_layout") || "kacheln";
+let zfBusy = new Set();   // rel von Themen/Fächern, deren Zusammenfassung gerade entsteht
 let current = null, view = null, zoom = +(localStorage.getItem("ak_zoom") || 860), showSol = true;
 
 function el(tag, attrs = {}, ...kids) {
@@ -26,7 +28,11 @@ async function api(path, opts) {
   return r.json();
 }
 const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-function toast(msg) { const t = $("#toast"); t.textContent = msg; t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", 3500); }
+function toast(msg, action) {   // action: [Beschriftung, Funktion] – z. B. Rückgängig
+  const t = $("#toast"); t.replaceChildren(msg);
+  if (action) t.append(el("button", { class: "btn xs primary", onclick: () => { t.style.display = "none"; action[1](); } }, action[0]));
+  t.style.display = "block"; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", action ? 9000 : 3500);
+}
 const display = n => (n || "").replace(/^\d{2,3}_/, "").replace(/_/g, " ");
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest(".modal").classList.remove("show"));
 document.querySelectorAll(".modal").forEach(m => m.addEventListener("mousedown", e => { if (e.target === m) m.classList.remove("show"); }));
@@ -77,7 +83,15 @@ function renderList() {
   const inp = el("input", { type: "search", placeholder: "Suchen …", value: search, oninput: e => { search = e.target.value; renderList(); const i = $("#list input[type=search]"); i.focus(); i.setSelectionRange(search.length, search.length); } });
   const nFiles = f.themen.reduce((a, t) => a + t.dateien.length, 0);
   box.append(el("div", { class: "fachhead" }, el("h2", {}, f.name.replace(/_/g, " ")),
-    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`), el("span", { class: "spacer" }), inp));
+    el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`),
+    zfButton(f.rel || f.name, (f.themen.find(t => t.name === "00_Zusammenfassung")?.dateien || []).some(d => d.zusammenfassung), "Fach zusammenfassen", `das ganze Fach ${f.name.replace(/_/g, " ")}`),
+    el("span", { class: "spacer" }),
+    el("div", { class: "vtoggle", role: "group", "aria-label": "Ansicht" },
+      ...[["kacheln", "▦ Kacheln"], ["liste", "☰ Liste"]].map(([k, label]) => el("button", { class: layout === k ? "on" : "", "aria-pressed": String(layout === k),
+        onclick: () => { layout = k; localStorage.setItem("ak_layout", k); renderList(); } }, label))),
+    inp));
+  const tiles = layout === "kacheln", grid = el("div", { class: "topics" + (tiles ? " tiles" : "") });
+  box.append(grid);
   let shown = 0;
   for (const t of f.themen) {
     const files = q ? t.dateien.filter(d => (d.name + " " + t.titel).toLowerCase().includes(q)) : t.dateien;
@@ -85,29 +99,78 @@ function renderList() {
     shown++;
     const isClosed = closed.has(t.rel) && !q;
     const cnt = Object.keys(ARTEN).map(a => [a, files.filter(d => d.art === a).length]).filter(x => x[1]);
-    box.append(el("div", { class: "topic" + (isClosed ? " closed" : "") },
+    grid.append(el("div", { class: "topic" + (isClosed ? " closed" : "") },
       el("div", { class: "thead", onclick: () => toggleTopic(t.rel) },
         el("span", { class: "nr" }, t.nr != null ? String(t.nr).padStart(2, "0") : "–"), el("span", { class: "tt" }, t.titel),
         t.lehrjahr ? el("span", { class: "lj" }, `${t.lehrjahr}. Lehrjahr`) : null, el("span", { class: "spacer" }),
+        t.sortiert && t.name !== "00_Zusammenfassung" ? zfButton(t.rel, t.dateien.some(d => d.zusammenfassung), "Zusammenfassen", `das Thema „${t.titel}“`) : null,
         ...cnt.map(([a, n]) => el("span", { class: "art " + a }, `${n} ${n !== 1 ? { arbeitsblatt: "Arbeitsblätter", skript: "Skripte", material: "Material" }[a] : ARTEN[a]}`)),
         el("span", { class: "muted" }, isClosed ? "▸" : "▾")),
-      el("div", { class: "tbody" }, ...files.map(d => fileRow(d, t, f)))));
+      el("div", { class: "tbody" }, tiles ? el("div", { class: "ftiles" }, ...files.map(d => fileTile(d, t, f))) : files.map(d => fileRow(d, t, f)))));
   }
   if (!shown) box.append(el("div", { class: "empty" }, q ? "Nichts gefunden." : "Dieses Fach ist leer."));
   box.scrollTop = keep;
 }
+function zfButton(rel, exists, label, what) {
+  const busy = zfBusy.has(rel);
+  return el("button", { class: "btn xs zfbtn", disabled: busy, title: busy ? "Zusammenfassung wird erstellt …"
+      : (exists ? `Zusammenfassung für ${what} neu erstellen (alte Version wird gesichert)` : `Claude fasst ${what} als Lern-PDF zusammen`),
+    onclick: e => { e.stopPropagation(); summarize(rel, exists, what); } },
+    busy ? [el("span", { class: "spin" }), " läuft …"] : "✦ " + (exists ? label.replace("zusammenfassen", "neu zusammenfassen").replace(/^Zusammenfassen$/, "Neu zusammenfassen") : label));
+}
+async function summarize(rel, exists, what) {
+  if (exists && !confirm(`Zusammenfassung für ${what} neu erstellen? Die bisherige Version wird in .akari/backup gesichert.`)) return;
+  try { await post("/api/zusammenfassung", { rel }); zfBusy.add(rel); renderList(); openJobs(); loadJobs(); } catch (e) { toast(e.message); }
+}
+const zfChip = d => d.zusammenfassung ? el("span", { class: "chip zf" }, "✦ Zusammenfassung") : el("span", { class: "art " + d.art }, ARTEN[d.art]);
+async function delFile(d) {
+  const what = d.filled && d.original ? `„${d.name}“ löschen?\n\nDie ausgefüllte Version und das leere Original kommen in den Papierkorb (.akari/papierkorb).`
+    : `„${d.name}“ löschen?\n\n${d.typ === "ordner" ? "Der Ordner" : "Die Datei"} kommt in den Papierkorb (.akari/papierkorb).`;
+  if (!confirm(what)) return;
+  try {
+    const r = await post("/api/loeschen", { rel: d.filled || d.rel });
+    if (current && current.key === (d.filled || d.rel)) $("#vClose").click();
+    await loadTree();
+    toast(`„${d.name}“ gelöscht`, ["Rückgängig", async () => {
+      try { await post("/api/wiederherstellen", { id: r.id }); await loadTree(); toast(`„${d.name}“ wiederhergestellt`); } catch (e) { toast(e.message); }
+    }]);
+  } catch (e) { toast(e.message); }
+}
+const canFill = d => d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status);
+function fileTile(d, t, f) {
+  const key = d.filled || d.rel, active = current && current.key === key;
+  const icon = d.typ === "ordner" ? "📁" : ICON[d.typ] || "📎";
+  const pv = el("div", { class: "pv" });
+  if (d.viewable || d.filled) {   // Vorschau der ersten Seite (zwischengespeichert)
+    const img = el("img", { loading: "lazy", alt: "", src: `/render?rel=${encodeURIComponent(d.filled || d.rel)}&p=0&w=${devicePixelRatio > 1.2 ? 500 : 300}` });
+    img.onerror = () => img.replaceWith(icon);
+    pv.append(img);
+  } else pv.append(icon);
+  pv.append(d.nr != null ? el("span", { class: "rn" }, String(d.nr).padStart(2, "0")) : "",
+    d.filled ? el("span", { class: "done", title: "Ausgefüllt" }, "✅") : "",
+    el("button", { class: "btn xs edit", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"),
+    el("button", { class: "btn xs del danger", title: "Löschen (Papierkorb)", onclick: e => { e.stopPropagation(); delFile(d); } }, "🗑"));
+  const showStatus = !d.filled && (d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status));
+  const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : "";
+  return el("div", { class: "tile" + (active ? " active" : ""), title: d.name + (note ? "\n" + note : ""), onclick: () => openFile(d) },
+    pv, el("div", { class: "nm" }, d.name),
+    el("div", { class: "meta" }, zfChip(d),
+      showStatus ? el("span", { class: "chip s-" + d.status }, STATUS[d.status] || d.status) : null),
+    canFill(d) ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null);
+}
 function fileRow(d, t, f) {
   const key = d.filled || d.rel, active = current && current.key === key;
   const acts = [];
-  const fillBtn = d.art === "arbeitsblatt" && !d.filled && d.original && d.fillable && !["in_arbeit", "warteschlange"].includes(d.status)
+  const fillBtn = canFill(d)
     ? el("button", { class: "btn xs primary", onclick: e => { e.stopPropagation(); fill(d.original, false); } }, "Ausfüllen") : null;
-  acts.push(el("button", { class: "btn xs", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"));
+  acts.push(el("button", { class: "btn xs", title: "Fach, Thema, Art oder Titel ändern", onclick: e => { e.stopPropagation(); openEditor(d, t, f); } }, "✎"),
+    el("button", { class: "btn xs danger", title: "Löschen (Papierkorb)", onclick: e => { e.stopPropagation(); delFile(d); } }, "🗑"));
   const showStatus = d.art === "arbeitsblatt" || ["in_arbeit", "warteschlange", "fehler"].includes(d.status);
   const note = d.note ? d.note + (d.kosten === "Abo" ? " · über das Abo" : d.kosten ? " · ≈ " + d.kosten : "") : null;
   return el("div", { class: "row" + (active ? " active" : ""), onclick: () => openFile(d) },
     el("span", { class: "rn" }, d.nr != null ? String(d.nr).padStart(2, "0") : ""),
     el("span", {}, d.filled ? "✅" : ICON[d.typ] || "📎"), el("span", { class: "nm" }, d.name),
-    el("span", { class: "art " + d.art }, ARTEN[d.art]),
+    zfChip(d),
     showStatus ? el("span", { class: "chip s-" + d.status }, STATUS[d.status] || d.status) : null,
     fillBtn, el("span", { class: "acts" + (d.status === "fehler" ? " show" : "") }, ...acts),
     note && active ? el("div", { class: "note" }, note) : null);
@@ -152,6 +215,7 @@ $("#zoomIn").onclick = () => { zoom = Math.min(1800, zoom + 140); localStorage.s
 $("#zoomOut").onclick = () => { zoom = Math.max(300, zoom - 140); localStorage.setItem("ak_zoom", zoom); renderPages(); };
 $("#vClose").onclick = () => { current = null; view = null; $("#main").classList.add("noview"); $("#pages").replaceChildren(); renderList(); };
 $("#refill").onclick = () => current && fill(current.doc.original, !!current.doc.filled);
+$("#vDel").onclick = () => current && delFile(current.doc);
 $("#vEdit").onclick = () => { if (!current) return; const f = findFach(sel); const t = f && f.themen.find(t => t.dateien.includes(current.doc)); openEditor(current.doc, t, f); };
 document.addEventListener("keydown", e => { if (e.key === "Escape") { const m = document.querySelector(".modal.show"); if (m) m.classList.remove("show"); else if (current) $("#vClose").click(); } });
 
@@ -477,11 +541,13 @@ $("#jobsClose").onclick = () => $("#jobs").classList.remove("show");
 let lastActive = 0;
 async function loadJobs() {
   const jobs = await api("/api/jobs");
-  const active = jobs.filter(j => j.status === "wartet" || j.status === "läuft").length;
+  const running = jobs.filter(j => j.status === "wartet" || j.status === "läuft"), active = running.length;
+  const zf = new Set(running.filter(j => j.kind === "zusammenfassung").map(j => j.rel));
+  if ([...zf].join("|") !== [...zfBusy].join("|")) { zfBusy = zf; if (data) renderList(); }
   $("#jobCount").textContent = active ? `(${active} aktiv)` : "";
   $("#jobList").replaceChildren(...(jobs.length ? jobs.map(j => {
     const cls = { "läuft": "in_arbeit", wartet: "warteschlange", fehler: "fehler" }[j.status] || "ausgefuellt";
-    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
+    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, (j.kind === "zusammenfassung" ? "✦ Zusammenfassung: " : "") + j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
       j.log.length ? el("pre", {}, j.log.join("\n")) : null);
   }) : [el("div", { class: "empty" }, "Noch keine Aufträge.")]));
   if (active !== lastActive) { lastActive = active; loadTree(); }
