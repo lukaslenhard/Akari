@@ -64,12 +64,17 @@ async function loadTree() {
 }
 const findFach = n => data && data.faecher.find(f => f.name === n);
 const isOpen = d => d.status === "in_arbeit" || d.status === "warteschlange" || d.status === "fehler" || (d.art === "arbeitsblatt" && !d.filled && d.fillable && d.status === "neu");
+const fachName = n => (n || "").replace(/_/g, " ");
+const fachDot = f => el("span", { class: "fdot", style: f && f.farbe ? `--f:${f.farbe}` : null });
 function renderNav() {
-  const nav = $("#nav"); nav.replaceChildren(el("h2", {}, "Fächer"));
+  const nav = $("#nav");
+  nav.replaceChildren(el("h2", {}, "Fächer", el("button", { class: "navcfg", title: "Fächer verwalten", onclick: () => openFaecher() }, "⚙")));
   for (const f of data.faecher) {
     const files = f.themen.flatMap(t => t.dateien), open = files.filter(isOpen).length;
-    nav.append(el("button", { class: f.name === sel ? "sel" : "", onclick: () => { sel = f.name; localStorage.setItem("ak_sel", sel); renderNav(); renderList(); } },
-      f.name.replace(/_/g, " "), open ? el("span", { class: "badge" }, String(open)) : null,
+    nav.append(el("button", { class: f.name === sel ? "sel" : "", title: f.titel ? `${fachName(f.name)} – ${f.titel}` : null,
+      onclick: () => { sel = f.name; localStorage.setItem("ak_sel", sel); renderNav(); renderList(); } },
+      fachDot(f), el("span", { class: "fn" }, fachName(f.name), f.titel ? el("small", {}, f.titel) : null),
+      open ? el("span", { class: "badge" }, String(open)) : null,
       el("span", { class: "count" }, `${f.themen.filter(t => t.sortiert).length}`)));
   }
   if (!data.faecher.length) nav.append(el("div", { class: "muted small", style: "padding:6px 10px" }, "Noch keine Fächer"));
@@ -82,7 +87,7 @@ function renderList() {
   const q = search.trim().toLowerCase();
   const inp = el("input", { type: "search", placeholder: "Suchen …", value: search, oninput: e => { search = e.target.value; renderList(); const i = $("#list input[type=search]"); i.focus(); i.setSelectionRange(search.length, search.length); } });
   const nFiles = f.themen.reduce((a, t) => a + t.dateien.length, 0);
-  box.append(el("div", { class: "fachhead" }, el("h2", {}, f.name.replace(/_/g, " ")),
+  box.append(el("div", { class: "fachhead" }, el("h2", {}, fachDot(f), fachName(f.name), f.titel ? el("span", { class: "ftitel" }, f.titel) : null),
     el("span", { class: "muted small" }, `${f.themen.filter(t => t.sortiert).length} Themen · ${nFiles} Dateien`),
     zfButton(f.rel || f.name, (f.themen.find(t => t.name === "00_Zusammenfassung")?.dateien || []).some(d => d.zusammenfassung), "Fach zusammenfassen", `das ganze Fach ${f.name.replace(/_/g, " ")}`),
     el("span", { class: "spacer" }),
@@ -104,6 +109,8 @@ function renderList() {
         el("span", { class: "nr" }, t.nr != null ? String(t.nr).padStart(2, "0") : "–"), el("span", { class: "tt" }, t.titel),
         t.lehrjahr ? el("span", { class: "lj" }, `${t.lehrjahr}. Lehrjahr`) : null, el("span", { class: "spacer" }),
         t.sortiert && t.name !== "00_Zusammenfassung" ? zfButton(t.rel, t.dateien.some(d => d.zusammenfassung), "Zusammenfassen", `das Thema „${t.titel}“`) : null,
+        t.sortiert && t.name !== "00_Zusammenfassung" ? el("button", { class: "btn xs zfbtn", title: "Präsentation zu diesem Thema mit Claude erstellen",
+          onclick: e => { e.stopPropagation(); openPraesi(t, f); } }, "◧ Präsentation") : null,
         ...cnt.map(([a, n]) => el("span", { class: "art " + a }, `${n} ${n !== 1 ? { arbeitsblatt: "Arbeitsblätter", skript: "Skripte", material: "Material" }[a] : ARTEN[a]}`)),
         el("span", { class: "muted" }, isClosed ? "▸" : "▾")),
       el("div", { class: "tbody" }, tiles ? el("div", { class: "ftiles" }, ...files.map(d => fileTile(d, t, f))) : files.map(d => fileRow(d, t, f)))));
@@ -188,6 +195,8 @@ async function openView() {
   $("#openRaw").href = "/files/" + enc(current.rel);
   $("#refill").style.display = d.art === "arbeitsblatt" && d.original && d.fillable !== false ? "" : "none";
   $("#refill").textContent = d.filled ? "Neu ausfüllen" : "Ausfüllen";
+  $("#vTalk").style.display = ["pptx", "odp", "ppt"].includes(d.typ) ? "" : "none";
+  $("#vPresent").style.display = "none";
   $("#pages").replaceChildren(el("div", { class: "msg" }, el("span", { class: "spin" }), " Lade …"));
   try { view = await api("/api/view?rel=" + encodeURIComponent(current.rel)); }
   catch (e) { $("#pages").replaceChildren(el("div", { class: "msg" }, e.message)); view = null; return; }
@@ -195,6 +204,7 @@ async function openView() {
   sw.style.display = d.filled ? "" : "none";
   sw.classList.toggle("dis", !can); $("#solToggle").disabled = !can; $("#solToggle").checked = showSol || !can;
   sw.title = can ? "Lösungen ein- oder ausblenden" : "Kein leeres Original vorhanden";
+  $("#vPresent").style.display = view.kind === "pdf" ? "" : "none";
   renderPages();
 }
 function renderPages() {
@@ -216,8 +226,14 @@ $("#zoomOut").onclick = () => { zoom = Math.max(300, zoom - 140); localStorage.s
 $("#vClose").onclick = () => { current = null; view = null; $("#main").classList.add("noview"); $("#pages").replaceChildren(); renderList(); };
 $("#refill").onclick = () => current && fill(current.doc.original, !!current.doc.filled);
 $("#vDel").onclick = () => current && delFile(current.doc);
+$("#vPresent").onclick = () => view && view.kind === "pdf" && present(view.rel, view.pages, current.name);
+$("#vTask").onclick = () => current && openTask(null, { fach: sel, datei: current.rel, titel: "" });
+$("#vTalk").onclick = async () => {
+  if (!current || !confirm(`Claude bereitet den Vortrag zu „${current.name}“ vor (Stichpunkte und Sprechtext je Folie, mögliche Rückfragen, Tipps).\n\nDas Ergebnis landet als PDF neben der Präsentation.`)) return;
+  try { await post("/api/vortrag", { rel: current.rel }); openJobs(); loadJobs(); } catch (e) { toast(e.message); }
+};
 $("#vEdit").onclick = () => { if (!current) return; const f = findFach(sel); const t = f && f.themen.find(t => t.dateien.includes(current.doc)); openEditor(current.doc, t, f); };
-document.addEventListener("keydown", e => { if (e.key === "Escape") { const m = document.querySelector(".modal.show"); if (m) m.classList.remove("show"); else if (current) $("#vClose").click(); } });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#present").classList.contains("show")) { const m = document.querySelector(".modal.show"); if (m) m.classList.remove("show"); else if (current) $("#vClose").click(); } });
 
 async function fill(rel, existing) {
   if (existing && !confirm("Neu ausfüllen? Die bisherige Version wird in .akari/backup gesichert.")) return;
@@ -236,7 +252,7 @@ function wahlForm(w, onChange) {
   const seg = el("div", { class: "seg" }, ...Object.entries(ARTEN).map(([k, v]) => el("button", { type: "button", "data-v": k, onclick: () => { w.art = k; sync(); onChange(); } }, v)));
   function fillFach() {
     const known = faecher.some(f => f.name === w.fach);
-    fachSel.replaceChildren(...faecher.map(f => el("option", { value: f.name }, f.name.replace(/_/g, " "))), el("option", { value: NEW }, "＋ Neues Fach …"));
+    fachSel.replaceChildren(...faecher.map(f => el("option", { value: f.name }, fachName(f.name) + (f.titel ? ` – ${f.titel}` : ""))), el("option", { value: NEW }, "＋ Neues Fach anlegen …"));
     fachSel.value = known && !w.fach_neu ? w.fach : NEW;
     if (fachSel.value === NEW) fachNew.value = w.fach || "";
   }
@@ -539,6 +555,7 @@ function openJobs() { $("#jobs").classList.add("show"); }
 $("#jobsBtn").onclick = () => $("#jobs").classList.toggle("show");
 $("#jobsClose").onclick = () => $("#jobs").classList.remove("show");
 let lastActive = 0;
+const JOBART = { zusammenfassung: "✦ Zusammenfassung: ", praesentation: "◧ Präsentation: ", vortrag: "🎤 Vortrag: ", einordnen: "⇄ Neu einordnen: " };
 async function loadJobs() {
   const jobs = await api("/api/jobs");
   const running = jobs.filter(j => j.status === "wartet" || j.status === "läuft"), active = running.length;
@@ -547,7 +564,7 @@ async function loadJobs() {
   $("#jobCount").textContent = active ? `(${active} aktiv)` : "";
   $("#jobList").replaceChildren(...(jobs.length ? jobs.map(j => {
     const cls = { "läuft": "in_arbeit", wartet: "warteschlange", fehler: "fehler" }[j.status] || "ausgefuellt";
-    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, (j.kind === "zusammenfassung" ? "✦ Zusammenfassung: " : "") + j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
+    return el("div", { class: "job" }, el("div", { class: "top" }, el("span", { class: "rel" }, (JOBART[j.kind] || "") + j.rel.split("/").map(display).join(" › ")), el("span", { class: "chip s-" + cls }, j.status)),
       j.log.length ? el("pre", {}, j.log.join("\n")) : null);
   }) : [el("div", { class: "empty" }, "Noch keine Aufträge.")]));
   if (active !== lastActive) { lastActive = active; loadTree(); }
@@ -560,6 +577,7 @@ async function refresh() { await loadTree(); await loadJobs(); }
   $("#mClaude").hidden = !ME.admin;
   $("#watchInfo").textContent = ME.watch ? "· Ordner „Eingang“ wird überwacht" : "";
   await refresh(); loadSettings();
+  initPages();
   items = await api("/api/neu"); updateAddBadge();
   for (const it of items) if (it.vorschlag) edits[it.id] = { ...it.vorschlag, ziel: it.ziel };
 })();

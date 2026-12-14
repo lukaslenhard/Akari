@@ -75,7 +75,9 @@ def full_text(p: Path, chars: int = PER_FILE) -> str:
 
 
 def is_summary(rel: str | None, state: L.State) -> bool:
-    return bool(rel and (state.get(rel) or {}).get("zusammenfassung"))
+    """Von Akari erzeugt (Zusammenfassung, Präsentation, Vortrag) – fließt nicht wieder als Material ein."""
+    st = (state.get(rel) or {}) if rel else {}
+    return bool(st.get("zusammenfassung") or st.get("generiert"))
 
 
 def topic_material(t: Path, state: L.State, log: Callable[[str], None]) -> dict[str, str]:
@@ -101,7 +103,7 @@ def topic_material(t: Path, state: L.State, log: Callable[[str], None]) -> dict[
 
 def summary_file(t: Path, state: L.State) -> Path | None:
     for f in sorted(t.iterdir()) if t.is_dir() else []:
-        if f.is_file() and is_summary(L.rel(f), state):
+        if f.is_file() and (state.get(L.rel(f)) or {}).get("zusammenfassung"):
             return f
     return None
 
@@ -144,8 +146,13 @@ def to_html(z: dict, quelle: str) -> str:
 
 
 def write_pdf(z: dict, quelle: str, dst: Path):
+    html_to_pdf(to_html(z, quelle), dst)
+
+
+def html_to_pdf(body: str, dst: Path, css: str = ""):
+    """HTML (mit den Klassen aus CSS) als A4-PDF mit Seitenzahlen schreiben."""
     fonts = Path(C.FONT_REG).parent if C.FONT_REG else None
-    story = pymupdf.Story(html=to_html(z, quelle), user_css=CSS, archive=pymupdf.Archive(str(fonts)) if fonts else None)
+    story = pymupdf.Story(html=body, user_css=CSS + css, archive=pymupdf.Archive(str(fonts)) if fonts else None)
     page = pymupdf.paper_rect("a4")
     where = page + (50, 50, -50, -55)
     writer = pymupdf.DocumentWriter(str(dst))

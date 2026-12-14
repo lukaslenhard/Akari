@@ -43,6 +43,17 @@ Eingang/                                     ← hier abgelegte Dateien werden a
 
 ## Oberfläche
 
+Oben gibt es vier Reiter: **Start**, **Ablage**, **Aufgaben** und **Noten**.
+
+- **Start**: Übersicht mit anstehenden Aufgaben (Schnellerfassung per Enter), Notenschnitt je Fach, offenen Arbeitsblättern, zuletzt abgelegten Dateien und laufenden Aufträgen.
+- **Aufgaben**: Aufgaben mit Fälligkeit (Datum, optional Uhrzeit), Fach, Notiz und verknüpfter Datei, gruppiert nach überfällig, heute, morgen, diese Woche, später und ohne Datum. Im Viewer legt **＋ Aufgabe** eine Aufgabe zur geöffneten Datei an. Der Reiter zeigt, wie viele Aufgaben heute fällig oder überfällig sind.
+- **Noten**: Noten von 1 bis 6, auch mit Tendenz (`2+` = 1,7, `2-` = 2,3) oder Komma (`2,5`). Jede Note hat eine Art mit Gewicht (Standard: Schulaufgabe ×2, sonst ×1); Arten und Gewichte sind einstellbar. Schnitt je Fach = Σ Gewicht × Note ÷ Σ Gewicht, der Gesamtschnitt ist das Mittel der Fach-Schnitte.
+- **Fächer verwalten** (⚙ neben „Fächer“ oder im Menü): Kurzname (= Ordner), voller Name, Farbe und Reihenfolge. Claude ordnet neue Dateien **nur** in diese Fächer ein. Umbenennen verschiebt den Ordner samt Originalen, Noten und Aufgaben. **⇄ Neu einordnen** lässt Claude die Dateien eines Fachs prüfen und falsch einsortierte verschieben; **Auflösen** verteilt alle Dateien auf die übrigen Fächer und entfernt das Fach.
+- **Präsentationen**:
+  - **◧ Präsentation** im Themenkopf: Claude erstellt aus dem Material des Themas eine PPTX mit Sprechernotizen (Thema, Folienzahl, Dauer und Vorgaben einstellbar).
+  - **▶ Präsentieren** im Viewer: Vollbild, Folie für Folie (Pfeiltasten, Leertaste, Klick; Esc beendet). Geht mit PPTX, ODP und PDF.
+  - **🎤 Vortrag** im Viewer einer Präsentation: Claude erstellt ein PDF mit Einstieg, Stichpunkten und Sprechtext je Folie, Zeitplan, möglichen Rückfragen samt Antworten und Tipps.
+
 - **＋ Dateien / Drag & Drop**: Dateien ins Fenster ziehen. Claude schlägt **Fach, Thema, Art und Titel** vor, und Akari zeigt das Ziel an, z. B. `ITS › 06 IPv4 und Subnetting › 05_Subnetting_Übung.pdf`. Alles lässt sich ändern, auch ein neues Fach oder ein neues Thema mit Lehrjahr anlegen. Danach **Einordnen** oder **Ausfüllen** (einordnen und Lösungen eintragen lassen).
   - ZIPs werden entpackt und Ordner für Ordner einsortiert.
   - Große Dateien werden in 32-MB-Stücken hochgeladen und passen so durch Proxys mit Größenlimit (z. B. 100 MB bei Cloudflare).
@@ -170,7 +181,7 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend au
 | Modul | Aufgabe |
 |---|---|
 | `web.py` | FastAPI-App: Start, Anmelde-Middleware, bindet die Router ein |
-| `routes/` | Endpunkte: `auth`, `pages`, `accounts`, `claude`, `files`, `inbox`; gemeinsame Helfer in `common.py` |
+| `routes/` | Endpunkte: `auth`, `pages`, `accounts`, `claude`, `files`, `inbox`, `planer`; gemeinsame Helfer in `common.py` |
 | `cli.py` | Kommandozeile `akari …` |
 | `pipeline.py` | Warteschlange und Worker-Thread, Ablauf pro Datei |
 | `claude_fill.py` | Ausfüllen über Abo (`claude -p`) oder API, Prüfrunden |
@@ -180,6 +191,8 @@ Global: `--root PFAD` oder `--user NAME` (Ablage eines Kontos) und `--backend au
 | `library.py` | Pfade, Zustand (`.akari/state.json`), Dateibaum, ZIP- und Office-Umwandlung |
 | `users.py`, `claude_login.py`, `settings.py` | Konten und Sitzungen, Claude-Zugang, Einstellungen |
 | `watch.py`, `migrate.py`, `naming.py`, `viewer.py` | Ordner-Überwachung, Umstellung alter Ablagen, Namensschema, Seitenansicht |
+| `faecher.py`, `noten.py`, `aufgaben.py` | Feste Fächerliste, Noten mit Gewichtung, Aufgaben (`.akari/*.json`); Endpunkte in `routes/planer.py` |
+| `praesentation.py`, `summary.py` | Präsentationen und Vortragsvorbereitung mit Claude, Zusammenfassungen |
 
 Jede Anfrage und jeder Auftrag läuft in der Ablage des jeweiligen Kontos (`library.use_root`, eine ContextVar), so bleiben die Konten getrennt. Aufträge werden nacheinander von einem einzigen Worker abgearbeitet.
 

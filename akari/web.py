@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from . import library as L
 from . import users
 from .pipeline import Worker, reset_stuck
-from .routes import accounts, auth, claude, files, inbox, pages
+from .routes import accounts, auth, claude, files, inbox, pages, planer
 from .routes.common import COOKIE, PUBLIC, LoginThrottle
 from .watch import Watcher
 
@@ -70,6 +70,6 @@ def create_app(watch: bool = False) -> FastAPI:
         with L.use_root(user.root):
             return await call_next(request)
 
-    for r in (auth, pages, accounts, claude, files, inbox):
+    for r in (auth, pages, accounts, claude, files, inbox, planer):
         app.include_router(r.router)
     return app
