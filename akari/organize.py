@@ -121,19 +121,54 @@ def match_topic(fach: Path, name: str) -> Path | None:
     return None
 
 
+def feste_faecher(ohne: set[str] = frozenset()) -> list[str]:
+    """Die eingestellte Fächerliste (leer = noch keine Fächer → Claude darf ein neues vorschlagen)."""
+    from . import faecher
+    return [n for n in faecher.namen() if n not in ohne]
+
+
+def faecher_kontext(ohne: set[str] = frozenset(), *, gruppe: bool = False) -> tuple[str, list[str]]:
+    """Text für Claude mit allen wählbaren Fächern (voller Name und Themen) und die Namensliste fürs Schema."""
+    from . import faecher
+    fest = feste_faecher(ohne)
+    zeilen = [f"- {faecher.label(n)}: " + (", ".join(t.name for t in L.topics(L.root() / n)) or "(noch keine Themen)")
+              for n in fest]
+    if fest:
+        return ("Wähle das Fach aus dieser festen Liste – den Kurznamen vor dem „–“ exakt übernehmen. Es gibt KEINE "
+                "weiteren Fächer; nimm das inhaltlich nächstliegende:\n" + "\n".join(zeilen)), fest
+    return (("Vorhandene Fächer (Namen exakt übernehmen, wenn eins passt). " if gruppe else
+             "Wähle das Fach aus dieser Liste (Namen exakt übernehmen). ") +
+            "Ein neues Fach nur, wenn wirklich keins passt (dann kurzer üblicher Fachname bzw. Kürzel):\n(noch keine Fächer)"), []
+
+
+def _mit_enum(schema: dict, namen: list[str], gruppe: bool = False) -> dict:
+    """Schema-Kopie, in der „fach“ nur Werte aus der festen Liste annehmen darf."""
+    if not namen:
+        return schema
+    import copy
+    s = copy.deepcopy(schema)
+    props = s["properties"]["dateien"]["items"]["properties"] if gruppe else s["properties"]
+    props["fach"] = {"type": "string", "enum": namen}
+    return s
+
+
 def vorschlagen(p: Path, log: Callable[[str], None] = print, fach_fest: str | None = None,
-                thema_fest: str | None = None, name: str | None = None, client=None) -> dict:
-    """Claude schlägt Fach, Thema, Art und Titel vor (ohne etwas zu verschieben)."""
-    fach = match_fach(fach_fest) if fach_fest else L.location(p).fach
+                thema_fest: str | None = None, name: str | None = None, client=None,
+                fach_frei: bool = False, ohne: set[str] = frozenset()) -> dict:
+    """Claude schlägt Fach, Thema, Art und Titel vor (ohne etwas zu verschieben).
+    fach_frei: auch bei einer Datei, die schon in einem Fach liegt, das Fach neu wählen; ohne: diese Fächer nicht."""
+    fach = match_fach(fach_fest) if fach_fest else (None if fach_frei else L.location(p).fach)
+    namen: list[str] = []
     if fach:
         kontext = f"Das Fach steht fest: „{fach.name}“ – gib es unverändert zurück.\nVorhandene Themen:\n{fach_overview(fach)}"
         loc = L.location(p)
         if loc.topic and not loc.originale and loc.fach == fach:
             kontext += f"\nDie Datei liegt bereits im Thema „{loc.topic}“ – behalte es, wenn es inhaltlich passt."
     else:
-        liste = [f"- {f.name}: " + (", ".join(t.name for t in L.topics(f)) or "(noch keine Themen)") for f in L.faecher()]
-        kontext = ("Wähle das Fach aus dieser Liste (Namen exakt übernehmen). Ein neues Fach nur, wenn wirklich keins passt "
-                   "(dann kurzer üblicher Fachname bzw. Kürzel):\n" + ("\n".join(liste) or "(noch keine Fächer)"))
+        kontext, namen = faecher_kontext(ohne)
+        if fach_frei and L.location(p).fach and L.location(p).fach.name in namen:
+            kontext += (f"\nDie Datei liegt bisher im Fach „{L.location(p).fach.name}“, Thema „{L.location(p).topic or '-'}“. "
+                        "Behalte Fach und Thema, wenn sie passen; sonst wähle das passendere Fach.")
     if thema_fest:
         kontext += f"\nDas Thema ist vorgegeben: „{thema_fest}“ (thema_ist_neu=false)."
     prompt = f"""Ordne eine neue Datei in die Schulablage ein.
@@ -150,7 +185,7 @@ Begründung: ein kurzer Satz auf Deutsch.
 Datei: „{name or p.name}“ ({'Ordner' if p.is_dir() else p.suffix.lower() or 'ohne Endung'})
 Inhalt (Anfang): {snippet(p) or '(kein Text)'}"""
     log("Claude schlägt Fach, Thema und Art vor …")
-    d = ask_json(prompt, VORSCHLAG_SCHEMA, log=log, client=client)
+    d = ask_json(prompt, _mit_enum(VORSCHLAG_SCHEMA, namen), log=log, client=client)
     return _vorschlag(d, fach, thema_fest)
 
 
@@ -176,16 +211,18 @@ GRUPPE_SCHEMA = {
 
 
 def vorschlagen_gruppe(dateien: list[tuple[Path, str]], ordner: str, bisher: list[str] | None = None,
-                       fach_fest: str | None = None, log: Callable[[str], None] = print, client=None) -> list[dict]:
+                       fach_fest: str | None = None, log: Callable[[str], None] = print, client=None,
+                       ohne: set[str] = frozenset(), hinweis: str = "") -> list[dict]:
     """Ein Ordner aus einem ZIP auf einmal: Claude schlägt für jede Datei Fach, Thema, Art und Titel vor.
     `dateien` = [(Pfad, Anzeigename)], `ordner` = Ordnerpfad im ZIP, `bisher` = Entscheidungen zu früheren Ordnern."""
     fach = match_fach(fach_fest) if fach_fest else None
+    namen: list[str] = []
     if fach:
         kontext = f"Das Fach steht fest: „{fach.name}“ – gib es unverändert zurück.\nVorhandene Themen:\n{fach_overview(fach)}"
     else:
-        liste = [f"- {f.name}: " + (", ".join(t.name for t in L.topics(f)) or "(noch keine Themen)") for f in L.faecher()]
-        kontext = ("Vorhandene Fächer (Namen exakt übernehmen, wenn eins passt). Ein neues Fach nur, wenn wirklich keins passt "
-                   "(dann kurzer üblicher Fachname bzw. Kürzel):\n" + ("\n".join(liste) or "(noch keine Fächer)"))
+        kontext, namen = faecher_kontext(ohne, gruppe=True)
+    if hinweis:
+        kontext += "\n" + hinweis
     if bisher:
         kontext += ("\nSo wurden andere Ordner aus demselben Upload eingeordnet – bleib dabei konsistent "
                     "(gleiches Fach → exakt gleicher Fachname):\n" + "\n".join(f"- {b}" for b in bisher[-40:]))
@@ -211,7 +248,7 @@ Gib für JEDE Datei genau einen Eintrag mit ihrer Nummer zurück.
 Dateien:
 {liste}"""
     log(f"Claude ordnet {len(dateien)} Datei(en) aus „{ordner or 'ZIP'}“ ein …")
-    d = ask_json(prompt, GRUPPE_SCHEMA, log=log, client=client)
+    d = ask_json(prompt, _mit_enum(GRUPPE_SCHEMA, namen, gruppe=True), log=log, client=client)
     by_nr = {e["nr"]: e for e in d["dateien"]}
     out = []
     for i, (p, name) in enumerate(dateien, 1):
@@ -297,6 +334,68 @@ def einordnen(p: Path, log: Callable[[str], None] = print, thema_fest: str | Non
     return ablegen(p, v, log), v["art"]
 
 
+def neu_einordnen(fach: Path, entfernen: bool = False, log: Callable[[str], None] = print, client=None) -> dict:
+    """Alle Dateien eines Fachs von Claude prüfen lassen; was in ein anderes Fach der Liste gehört, wandert dorthin
+    (mit Originalen). entfernen=True: das Fach wird aufgelöst – alles wandert in andere Fächer, danach ist es weg."""
+    from . import faecher
+    if fach.name not in faecher.namen():
+        raise ValueError(f"„{fach.name}“ ist kein Fach")
+    ohne = {fach.name} if entfernen else set()
+    if entfernen and not feste_faecher(ohne):
+        raise ValueError("Es gibt kein anderes Fach, in das die Dateien wandern könnten")
+    state = L.State()
+    gruppen = [(t, L.topic_entry(t, fach, state, set())) for t in L.topics(fach)]
+    lose = L.topic_entry(None, fach, state, set())
+    if lose["dateien"]:
+        gruppen.append((None, lose))
+    bisher: list[str] = []
+    geprueft = verschoben = 0
+    for t, entry in gruppen:
+        items = []
+        for d in entry["dateien"]:
+            p = L.root() / (d["filled"] or d["rel"])
+            if not p.exists():
+                continue
+            if d.get("zusammenfassung"):
+                if entfernen:  # gehört zum aufgelösten Fach – in den Papierkorb statt in ein fremdes Fach
+                    from . import trash
+                    trash.delete(p)
+                    log(f"Zusammenfassung in den Papierkorb: {d['name']}")
+                continue
+            items.append((p, d["name"] + (p.suffix.lower() if p.is_file() else "")))
+        tname = t.name if t else "(nicht einsortiert)"
+        hinweis = (f"Das Fach „{fach.name}“ wird aufgelöst: verteile die Dateien auf die Fächer der Liste." if entfernen else
+                   f"Die Dateien liegen bisher im Fach „{fach.name}“, Thema „{tname}“. Behalte Fach und Thema, wenn sie "
+                   "inhaltlich passen – nur was eindeutig in ein anderes Fach gehört, bekommt ein anderes.")
+        for i in range(0, len(items), 15):
+            chunk = items[i:i + 15]
+            vs = vorschlagen_gruppe(chunk, f"{fach.name}/{tname}", bisher, log=log, client=client, ohne=ohne, hinweis=hinweis)
+            for (p, name), v in zip(chunk, vs):
+                geprueft += 1
+                if v is None:
+                    log(f"Kein Vorschlag für {name} – bleibt liegen")
+                    continue
+                bisher.append(f"{name} → {v['fach']} / {v['thema']}")
+                if v["fach"] == fach.name and not entfernen:
+                    continue
+                if v.get("fach_neu"):
+                    log(f"{name}: Claude wollte ein unbekanntes Fach „{v['fach']}“ – bleibt liegen")
+                    continue
+                if not p.exists():
+                    continue
+                ablegen(p, v, log)
+                verschoben += 1
+    log(f"{geprueft} Datei(en) geprüft, {verschoben} in andere Fächer verschoben")
+    if entfernen:
+        rest = faecher.dateien(fach.name)
+        if rest:
+            log(f"Im Fach liegen noch {rest} Datei(en) – es bleibt bestehen")
+        else:
+            faecher.entfernen(fach.name)
+            log(f"Fach „{fach.name}“ entfernt")
+    return {"geprueft": geprueft, "verschoben": verschoben}
+
+
 def umkategorisieren(p: Path, art: str) -> Path:
     """Nur die Art ändern – die Datei bleibt, wo sie ist (Themenordner sind nicht nach Art getrennt)."""
     L.State().set_art(L.rel(p), art)
@@ -304,6 +403,9 @@ def umkategorisieren(p: Path, art: str) -> Path:
 
 
 def after_moves(pairs: list[list[str]]):
+    if pairs:
+        from . import aufgaben
+        aufgaben.datei_verschoben(pairs)
     state = L.State()
     specs = L.state_dir() / "specs"
     for a, b in pairs:

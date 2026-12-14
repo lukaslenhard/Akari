@@ -3,6 +3,7 @@
 Startet die echte App in einem Thread; Claude wird wie in test_akari.py durch Fake-Clients ersetzt.
 Wird übersprungen, wenn Playwright oder Chromium fehlen.
 """
+import re
 import shutil
 import socket
 import threading
@@ -67,12 +68,21 @@ def page(server):
         browser.close()
 
 
+def _home(base):
+    """Startseite – die App hängt die aktuelle Seite als #… an."""
+    return re.compile(re.escape(base) + r"/(#.*)?$")
+
+
+def _ablage(page):
+    page.click("#tabs button[data-page=ablage]")
+
+
 def _login(page, base, name, pw):
     page.goto(base + "/login")
     page.fill("input[name=name]", name)
     page.fill("input[name=passwort]", pw)
     page.click("#btn")
-    page.wait_for_url(base + "/")
+    page.wait_for_url(_home(base))
 
 
 def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
@@ -83,9 +93,11 @@ def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
     page.fill("input[name=name]", "lukas")
     page.fill("input[name=passwort]", "akari-test-1")
     page.click("#btn")
-    page.wait_for_url(base + "/")
+    page.wait_for_url(_home(base))
 
-    # Dateibaum
+    # Startseite ist Standard; Dateibaum unter „Ablage“
+    page.wait_for_selector(".start h1:has-text('lukas')")
+    _ablage(page)
     page.wait_for_selector("#nav button:has-text('ITS')")
     # Kachel-Ansicht ist Standard: Kachel mit Vorschaubild der ersten Seite
     tile = "#list .tile:has-text('Viele Seiten')"
@@ -153,6 +165,7 @@ def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
     page.click("#userMenu form button")
     page.wait_for_url(base + "/login*")
     _login(page, base, "lukas", "akari-test-2")
+    _ablage(page)
     page.wait_for_selector("#nav button:has-text('ITS')")
 
     # Zweites Konto sieht nichts von lukas
@@ -160,5 +173,85 @@ def test_hauptablaeufe(page, server, root, tmp_path):  # noqa: F811
     page.click("#userMenu form button")
     page.wait_for_url(base + "/login*")
     _login(page, base, "max", "max-pw-123")
+    _ablage(page)
     page.wait_for_selector("#list .empty")
-    assert page.locator("#nav button").count() == 0
+    assert page.locator("#nav > button").count() == 0
+
+
+def test_start_aufgaben_noten_faecher_praesentieren(page, server, root):  # noqa: F811
+    base = server
+    page.goto(base + "/")
+    page.wait_for_url(base + "/setup")
+    page.fill("input[name=name]", "lukas")
+    page.fill("input[name=passwort]", "akari-test-1")
+    page.click("#btn")
+    page.wait_for_selector(".start .stats")
+    assert page.locator("#tabs button.on").inner_text() == "Start"
+
+    # Aufgabe über die Schnellerfassung, Häkchen setzt sie auf erledigt (mit Rückgängig)
+    page.fill(".quick input[type=text]", "Referat VLAN vorbereiten")
+    page.press(".quick input[type=text]", "Enter")
+    page.wait_for_selector(".start .task:has-text('Referat VLAN')")
+    page.click("#tabs button[data-page=aufgaben]")
+    page.wait_for_selector(".tgroup:has-text('Ohne Datum') .task:has-text('Referat VLAN')")
+    page.click(".task:has-text('Referat VLAN')")                       # bearbeiten: Datum heute
+    page.fill("#tkDatum", time.strftime("%Y-%m-%d"))
+    page.click("#tkSave")
+    page.wait_for_selector(".tgroup.today .task:has-text('Referat VLAN')")
+    assert page.inner_text("#tbAufgaben") == "1"
+    page.check(".task:has-text('Referat VLAN') .tcheck")
+    page.wait_for_selector("#toast button:has-text('Rückgängig')")
+    page.wait_for_selector(".empty:has-text('Keine offenen Aufgaben')")
+    assert page.inner_text("#tbAufgaben") == ""
+
+    # Noten: Schulaufgabe (×2) und Ex (×1) → Schnitt 2,33
+    page.click("#tabs button[data-page=noten]")
+    page.wait_for_selector(".ncard:has-text('ITS')")
+    for note, art in (("2", "schulaufgabe"), ("3", "ex")):
+        page.click(".ncard:has-text('ITS') button:has-text('Note')")
+        page.fill("#ntNote", note)
+        page.select_option("#ntArt", art)
+        page.click("#ntSave")
+        page.wait_for_selector(f".ncard:has-text('ITS') .ntable td.nv:text-is('{note}')")
+    page.wait_for_selector(".ncard:has-text('ITS') .nschnitt:text-is('2,33')")
+    page.click(".ncard:has-text('ITS') button:has-text('Note')")
+    page.fill("#ntNote", "9")
+    page.click("#ntSave")
+    page.wait_for_selector("#ntMsg:has-text('1 bis 6')")
+    page.click("#noteDlg [data-close]")
+
+    # Fächer: neues Fach mit vollem Namen erscheint in der Navigation
+    page.click("#tabs button[data-page=ablage]")
+    page.click("nav .navcfg")
+    page.fill("#nfName", "LF9")
+    page.fill("#nfTitel", "Netzwerke")
+    page.click("#nfAdd")
+    page.wait_for_function("() => [...document.querySelectorAll('#fachRows .fachrow input[type=text]')].some(i => i.value === 'LF9')")
+    page.click("#faecherDlg [data-close]")
+    page.wait_for_selector("#nav button:has-text('Netzwerke')")
+    assert (root / "LF9").is_dir()
+
+    # Präsentieren: Vollbild-Ansicht, Pfeiltasten blättern, Esc beendet
+    page.click("#nav button:has-text('ITS')")
+    page.click("#list .tile:has-text('Viele Seiten')")
+    page.wait_for_selector("#pages img")
+    page.click("#vPresent")
+    page.wait_for_selector("#present.show #psImg")
+    assert page.inner_text("#psNum") == "1 / 5"
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    assert page.inner_text("#psNum") == "3 / 5"
+    page.wait_for_function("() => document.getElementById('psImg').complete && document.getElementById('psImg').naturalWidth > 0")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#present", state="hidden")
+    assert page.is_visible("#view")                                    # Viewer bleibt offen
+
+    # Präsentation erstellen: Dialog aus dem Themenkopf
+    page.click(".topic:has-text('OSI') button:has-text('Präsentation')")
+    assert page.input_value("#prThema") == "OSI"
+    page.click("#praesiDlg [data-close]")
+
+    # Startseite zeigt Notenschnitt und Fächer
+    page.click("#tabs button[data-page=start]")
+    page.wait_for_selector(".stat:has-text('Notenschnitt') b:text-is('2,33')")
+    page.wait_for_selector(".fchip.big:has-text('Netzwerke')")

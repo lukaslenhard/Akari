@@ -16,6 +16,7 @@ dependencies = [
   "python-multipart>=0.0.9",
   "watchdog>=4",
   "pydantic>=2",
+  "python-pptx>=1.0",  # Präsentationen erzeugen und lesen
 ]
 
 [project.optional-dependencies]

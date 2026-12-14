@@ -48,6 +48,11 @@ def app_js():
     return FileResponse(STATIC / "app.js", media_type="text/javascript", headers=NO_CACHE)
 
 
+@router.get("/seiten.js")
+def seiten_js():
+    return FileResponse(STATIC / "seiten.js", media_type="text/javascript", headers=NO_CACHE)
+
+
 @router.get("/theme.css")
 def theme_css():
     p = palette()

@@ -28,7 +28,8 @@ class UmordnenReq(Wahl):
 
 @router.get("/api/tree")
 def api_tree(request: Request):
-    return {"faecher": L.tree(L.State(), worker(request).busy()), "arten": ARTEN}
+    from .. import faecher
+    return {"faecher": faecher.annotate(L.tree(L.State(), worker(request).busy())), "arten": ARTEN}
 
 
 @router.get("/api/jobs")
